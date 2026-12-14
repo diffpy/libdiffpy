@@ -9,11 +9,13 @@
  *
  *****************************************************************************/
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <tuple>
+#include <type_traits>
 
 #if __has_include(<diffpy/srreal/kernels/PairTable.hpp>)
 #include <diffpy/srreal/kernels/PairTable.hpp>
@@ -35,15 +37,14 @@ void skipWithoutDevice() {
   }
 }
 
-// Pair derivatives require an actual PDFCalculator. Read its protected
-// pair statistics through a pointer to the base class member.
+// Read the protected pair statistics without deriving from the calculator.
 struct Inspect : PairQuantity {
-  static const auto& state(const PDFCalculator& calc) {
+  static const auto& state(const PairQuantity& calc) {
     return calc.*&Inspect::mallpairs;
   }
 };
 
-auto statistics(const PDFCalculator& calc) {
+auto statistics(const PairQuantity& calc) {
   const auto& s = Inspect::state(calc);
   return std::tuple{s.ondevice, s.pairs, s.peaks, calc.getEvaluatorType(),
                     calc.getEvaluatorTypeUsed()};
@@ -58,7 +59,7 @@ void checkBits(const Rows& actual, const Rows& reference) {
 }
 
 // Keep the value fixed so the envelope and occupancy terms agree exactly.
-void compare(PDFCalculator& calc, const auto& request) {
+void compare(auto& calc, const auto& request) {
   KernelGuard guard;
   setCalculationKernel(availableCalculationKernels().front());
   const auto expected = calc.getPDFDerivatives(request);
@@ -103,7 +104,8 @@ void compare(PDFCalculator& calc, const auto& request) {
 
 }  // namespace
 
-TEST_CASE("TestPDFDerivativesCuda::test_parameters", "[cuda]") {
+TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_parameters", "[cuda]",
+                   PDFCalculator, DebyePDFCalculator) {
   skipWithoutDevice();
   KernelGuard guard;
   setCalculationKernel(availableCalculationKernels().front());
@@ -118,7 +120,7 @@ TEST_CASE("TestPDFDerivativesCuda::test_parameters", "[cuda]") {
     INFO(name);
     for (const std::string model : {"jeong", "constant", "debye-waller"}) {
       INFO(model);
-      PDFCalculator calc;
+      TestType calc;
       setupEnvelopes(calc);
       Parameters params = {{"occupancy", 0}, {"uiso", 5}, {"occupancy", 5}};
       auto append = [&](const Parameters& more) {
@@ -126,7 +128,8 @@ TEST_CASE("TestPDFDerivativesCuda::test_parameters", "[cuda]") {
       };
       if (model == "constant") {
         setupConstant(calc);
-        calc.setPeakProfileByType("croppedgaussian");
+        if constexpr (std::is_same_v<TestType, PDFCalculator>)
+          calc.setPeakProfileByType("croppedgaussian");
         params.push_back({"width"});
       } else if (model == "debye-waller")
         setupDebyeWaller(calc);
@@ -144,13 +147,14 @@ TEST_CASE("TestPDFDerivativesCuda::test_parameters", "[cuda]") {
   }
 }
 
-TEST_CASE("TestPDFDerivativesCuda::test_shared_variables", "[cuda]") {
+TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_shared_variables", "[cuda]",
+                   PDFCalculator, DebyePDFCalculator) {
   skipWithoutDevice();
   const auto s = largeCell();
   const Form forms[] = {{"cluster", asCluster(*s)}, {"periodic", s}};
   for (const auto& [name, form] : forms) {
     INFO(name);
-    PDFCalculator calc;
+    TestType calc;
     setupLarge(calc);
     const auto original = calc.eval(form);
     auto moved = form->clone();
@@ -186,7 +190,8 @@ TEST_CASE("TestPDFDerivativesCuda::test_shared_variables", "[cuda]") {
   }
 }
 
-TEST_CASE("TestPDFDerivativesCuda::test_coincident_peak_order", "[cuda]") {
+TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_coincident_peak_order",
+                   "[cuda]", PDFCalculator, DebyePDFCalculator) {
   skipWithoutDevice();
   auto s = std::make_shared<AtomicStructureAdapter>();
   Atom a;
@@ -196,7 +201,7 @@ TEST_CASE("TestPDFDerivativesCuda::test_coincident_peak_order", "[cuda]") {
     a.xyz_cartn[0] = 0.125 * i;
     s->append(a);
   }
-  PDFCalculator calc;
+  TestType calc;
   calc.setRmax(2.0);
   calc.eval(s);
   // The first three pairs set the order of overlapping peaks even when
@@ -206,7 +211,8 @@ TEST_CASE("TestPDFDerivativesCuda::test_coincident_peak_order", "[cuda]") {
   compare(calc, Variables{tied, {{{"delta2"}, 1.0}}});
 }
 
-TEST_CASE("TestPDFDerivativesCuda::test_row_batches", "[cuda]") {
+TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_row_batches", "[cuda]",
+                   PDFCalculator, DebyePDFCalculator) {
   skipWithoutDevice();
   auto s = std::make_shared<AtomicStructureAdapter>();
   Atom a;
@@ -215,20 +221,29 @@ TEST_CASE("TestPDFDerivativesCuda::test_row_batches", "[cuda]") {
   Parameters params;
   for (int i = 0; i < 1026; ++i) {
     a.xyz_cartn[0] = 10 * (i / 2) + 2 * (i % 2);
+    // Distinct occupancies also split the Debye factors into Q tiles.
+    if constexpr (std::is_same_v<TestType, DebyePDFCalculator>)
+      a.occupancy = 0.5 + i * 0.0004;
     s->append(a);
     params.push_back({"x", i});
     params.push_back({"uiso", i});
   }
-  PDFCalculator calc;
+  TestType calc;
   calc.setRmax(4.1);
-  calc.setRstep(0.001);
+  if constexpr (std::is_same_v<TestType, DebyePDFCalculator>) {
+    calc.setRstep(0.1);
+    calc.setQmax(25);
+    calc.setQstep(0.006);
+  } else
+    calc.setRstep(0.001);
   calc.setMaxExtension(0);
   calc.eval(s);
   REQUIRE(params.size() * calc.value().size() > (8 << 20));
   compare(calc, params);
 }
 
-TEST_CASE("TestPDFDerivativesCuda::test_kernel_switch_and_mask", "[cuda]") {
+TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_kernel_switch_and_mask",
+                   "[cuda]", PDFCalculator, DebyePDFCalculator) {
   skipWithoutDevice();
   KernelGuard guard;
   const auto cpu = availableCalculationKernels().front();
@@ -238,7 +253,7 @@ TEST_CASE("TestPDFDerivativesCuda::test_kernel_switch_and_mask", "[cuda]") {
     INFO(kernel);
     for (bool mask : {false, true}) {
       INFO("mask " << mask);
-      PDFCalculator calc;
+      TestType calc;
       setupLarge(calc);
       if (mask) calc.setPairMask(0, 5, false);
       setCalculationKernel(cpu);
@@ -291,7 +306,8 @@ TEST_CASE("TestPDFDerivativesCuda::test_kernel_switch_and_mask", "[cuda]") {
   }
 }
 
-TEST_CASE("TestPDFDerivativesCuda::test_narrow_peaks_and_recovery", "[cuda]") {
+TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_narrow_peaks_and_recovery",
+                   "[cuda]", PDFCalculator, DebyePDFCalculator) {
   skipWithoutDevice();
   KernelGuard guard;
   auto s = std::make_shared<AtomicStructureAdapter>();
@@ -300,19 +316,27 @@ TEST_CASE("TestPDFDerivativesCuda::test_narrow_peaks_and_recovery", "[cuda]") {
   s->append(a);
   a.xyz_cartn[0] = 1.33345;
   s->append(a);
-  PDFCalculator calc;
+  TestType calc;
   setupConstant(calc);
   calc.setRstep(0.013);
   calc.setQmax(21);
   calc.setEvaluatorType(BASIC);
-  // The positive and negative lobes nearly cancel in the Q filter.
-  calc.setDoubleAttr("width", 0.019);
-  const Parameters params = {{"width"}, {"x", 1}};
-  calc.eval(s);
-  compare(calc, params);
-  // A single grid point in the peak window.
-  s->at(1).xyz_cartn[0] = 1.3;
-  calc.setDoubleAttr("width", 0.0001);
+  const Parameters params = {{"x", 1}, {"width"}};
+  if constexpr (std::is_same_v<TestType, PDFCalculator>) {
+    // The positive and negative lobes nearly cancel in the Q filter.
+    calc.setDoubleAttr("width", 0.019);
+    calc.eval(s);
+    compare(calc, params);
+    // A single grid point in the peak window.
+    s->at(1).xyz_cartn[0] = 1.3;
+    calc.setDoubleAttr("width", 0.0001);
+  } else {
+    // A pair of zero width still contributes when its distance changes.
+    calc.setDoubleAttr("width", 0.);
+    calc.eval(s);
+    compare(calc, params);
+    calc.setDoubleAttr("width", 0.21);
+  }
   calc.eval(s);
   compare(calc, params);
   for (const std::string kernel : {"cuda", "cuda-mixed"}) {
@@ -325,4 +349,59 @@ TEST_CASE("TestPDFDerivativesCuda::test_narrow_peaks_and_recovery", "[cuda]") {
     checkBits(calc.getPDFDerivatives(params), rows);
     CHECK(sameBits(value, calc.eval(s)));
   }
+}
+
+TEST_CASE("TestPDFDerivativesCuda::test_debye_empty_sites_and_cutoff",
+          "[cuda]") {
+  skipWithoutDevice();
+  const auto s = triclinic();
+  s->at(0).occupancy = s->at(1).occupancy = 0.;
+  s->at(5).occupancy = 0.41;
+  DebyePDFCalculator calc;
+  setJeongAttributes(calc);
+  calc.setRmax(9.);
+  calc.setQmax(25.);
+  const Variables vars = {
+    {{{"occupancy", 0}, 1.}},
+    {{{"x", 0}, 1.}},
+    {{{"uiso", 1}, 1.}},
+    {{{"occupancy", 0}, 0.5}, {{"x", 0}, 0.4}, {{"occupancy", 5}, -0.2}},
+    {{{"occupancy", 1}, 0.7}, {{"delta2"}, 0.3}, {{"a"}, -0.1}},
+    {{{"delta2"}, 1.}}};
+  Rows uncut;
+  for (double precision : {calc.getDebyePrecision(), 0., 1.}) {
+    INFO("precision " << precision);
+    calc.setDebyePrecision(precision);
+    calc.eval(s);
+    compare(calc, vars);
+    if (precision == 0.) uncut = calc.getPDFDerivatives(vars);
+    if (precision == 1.) CHECK(calc.getPDFDerivatives(vars) != uncut);
+  }
+}
+
+TEST_CASE("TestPDFDerivativesCuda::test_debye_pair_batches", "[cuda]") {
+  skipWithoutDevice();
+  // Over a million pairs, with a different number per pass for one and
+  // five columns. Keep the Q grid short.
+  auto s = std::make_shared<AtomicStructureAdapter>();
+  Atom a;
+  a.atomtype = "Ni";
+  a.uij_cartn = 0.005 * R3::identity();
+  // At 1500 sites the limit is 23. Sum 16 tied sites directly and
+  // slice 30 tied sites with the four Jeong parameters.
+  PDFVariable tied, sliced;
+  for (int i = 0; i < 1500; ++i) {
+    a.xyz_cartn = R3::Vector(i % 10, (i / 10) % 10, i / 100);
+    s->append(a);
+    if (i < 16) tied.push_back({{"uiso", i}, 1.});
+    if (i % 50 == 0) sliced.push_back({{"uiso", i}, 1.});
+  }
+  DebyePDFCalculator calc;
+  setJeongAttributes(calc);
+  calc.setRmax(20.);
+  calc.setQmax(2.);
+  calc.eval(s);
+  Variables vars{tied, sliced};
+  for (const auto& p : JEONG) vars.push_back({{p, 1.}});
+  compare(calc, vars);
 }

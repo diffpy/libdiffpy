@@ -325,13 +325,13 @@ struct FlatColumns {
 };
 
 template <class Sum>
-void sumDeviceDerivatives(const PairGeometryArgs& g, int npts,
+void sumDeviceDerivatives(const PairGeometryArgs& g, int npts, int maxSites,
                           std::span<const PDFDerivativeColumn> columns,
                           PDFDerivativeIndex& index, const Sum& sum) {
   const auto count = pairCount(g);
   if (!count || !npts) return;
-  // A warp can visit a few sites directly. Spread larger sets over slices.
-  ColumnGroups groups(columns, std::clamp(g.cntsites / 256, 2, 8));
+  // Visit a few sites directly. Spread larger sets over slices.
+  ColumnGroups groups(columns, maxSites);
   DerivativeIndex ranges{};
   if (g.translations && !groups.local.empty()) {
     index.update(g);
@@ -340,7 +340,7 @@ void sumDeviceDerivatives(const PairGeometryArgs& g, int npts,
   // Up to 64 MiB of results and 192 MiB of partial rows, or one long row.
   // Fix the partition even for a request of just one all-pairs column.
   // Twelve quadratics and a peak per lane fit in 48 KiB per block.
-  constexpr int capacity = 12;
+  constexpr int capacity = DERIVATIVE_COLUMNS;
   const int rowLimit = std::clamp((8 << 20) / npts, 1, 8192);
   const int partialLimit = std::max(1, (24 << 20) / npts);
   const int slices = int(std::min<long long>(
@@ -580,8 +580,9 @@ void pdfDerivativeSum(PDFPairSumArgs& a,
   const auto& kernel = pairSumKernel(a.mask != nullptr);
   if (kernel.pdfDerivativeSum) {
     a.workspace = state.workspaceFor(kernel);
+    const int maxSites = std::clamp(a.g.cntsites / 256, 2, 8);
     sumDeviceDerivatives(
-      a.g, a.npts, columns, state.derivatives,
+      a.g, a.npts, maxSites, columns, state.derivatives,
       [&](const DerivativeBatch& batch) { kernel.pdfDerivativeSum(a, batch); });
     return;
   }
@@ -598,10 +599,26 @@ void pdfDerivativeSum(PDFPairSumArgs& a,
   sumDerivatives(a, a.npts, columns, state.derivatives, group, peak);
 }
 
-void debyeDerivativeSum(const DebyePairSumArgs& a,
+void debyeDerivativeSum(DebyePairSumArgs& a,
                         std::span<const PDFDerivativeColumn> columns,
-                        PDFDerivativeIndex& index) {
-  const auto debye = pairSumKernel(true).debyeDerivative;
+                        PairSumState& state) {
+  const auto& kernel = pairSumKernel(a.mask != nullptr);
+  if (kernel.debyeDerivativeSum) {
+    a.workspace = state.workspaceFor(kernel);
+    const int sites = a.g.cntsites;
+    if (!sites) return;
+    // One thread walks the group's pairs for each Q point. Limit both
+    // the fraction of sites in a group and its estimated pair count.
+    const auto pairsPerSite = std::max(1LL, 2 * pairCount(a.g) / sites);
+    const int maxSites =
+      std::max(2, std::min(sites / 64, int(131072 / pairsPerSite)));
+    sumDeviceDerivatives(a.g, a.nq, maxSites, columns, state.derivatives,
+                         [&](const DerivativeBatch& batch) {
+                           kernel.debyeDerivativeSum(a, batch);
+                         });
+    return;
+  }
+  const auto debye = kernel.debyeDerivative;
   auto group = [&](DerivativeGroups& groups, const Pair& p, double width,
                    Tangents t) {
     // Even a pair of zero width contributes when its distance changes.
@@ -621,7 +638,7 @@ void debyeDerivativeSum(const DebyePairSumArgs& a,
     }
     debye({sum, sa - sd / g.dist, sd, -g.width * sw / PAIR_SIGMA_TO_FWHM});
   };
-  sumDerivatives(a, a.nq, columns, index, group, peak);
+  sumDerivatives(a, a.nq, columns, state.derivatives, group, peak);
 }
 
 }  // namespace kernels

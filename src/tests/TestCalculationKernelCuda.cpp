@@ -510,6 +510,7 @@ TEST_CASE("TestCalculationKernelCuda::test_kernels_of_the_cpu", "[cuda]") {
   CHECK(cpu.pdfPairSum);
   CHECK_FALSE(cpu.pdfDerivativeSum);
   CHECK(cpu.debyePairSum);
+  CHECK_FALSE(cpu.debyeDerivativeSum);
   for (const char* name : {"cuda", "cuda-mixed"}) {
     INFO("kernel " << name);
     setCalculationKernel(name);
@@ -521,6 +522,7 @@ TEST_CASE("TestCalculationKernelCuda::test_kernels_of_the_cpu", "[cuda]") {
     CHECK(k.pdfPairSum);
     CHECK(k.pdfDerivativeSum);
     CHECK(k.debyePairSum);
+    CHECK(k.debyeDerivativeSum);
     CHECK(k.makeWorkspace);
     CHECK(k.onDevice);
   }

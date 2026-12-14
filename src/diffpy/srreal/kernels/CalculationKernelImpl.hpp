@@ -237,8 +237,10 @@ struct DerivativeIndex {
   const DerivativeOffset *first, *second, *reverse;
 };
 
-/// A warp owns these consecutive columns. With no sites it owns one
-/// slice of the full pair list and uses structure indices directly.
+constexpr int DERIVATIVE_COLUMNS = 12;
+
+/// Consecutive columns for the same sites. With no sites, each slice
+/// of the full pair list uses structure indices directly.
 struct DerivativeItem {
   int row, columns, firstSite, sites;
   DerivativeOffset offset;
@@ -293,6 +295,8 @@ struct CalculationKernel {
   bool onDevice = false;
   void (*pdfDerivativeSum)(const PDFPairSumArgs&,
                            const DerivativeBatch&) = nullptr;
+  void (*debyeDerivativeSum)(const DebyePairSumArgs&,
+                             const DerivativeBatch&) = nullptr;
 };
 
 /// The active kernel, exported for the unit tests.
@@ -342,6 +346,9 @@ PairSumStats cudaDebyePairSum(const DebyePairSumArgs&);
 PairSumStats cudaDebyePairSumMixed(const DebyePairSumArgs&);
 void cudaPDFDerivativeSum(const PDFPairSumArgs&, const DerivativeBatch&);
 void cudaPDFDerivativeSumMixed(const PDFPairSumArgs&, const DerivativeBatch&);
+void cudaDebyeDerivativeSum(const DebyePairSumArgs&, const DerivativeBatch&);
+void cudaDebyeDerivativeSumMixed(const DebyePairSumArgs&,
+                                 const DerivativeBatch&);
 PairSumWorkspace* makeCudaWorkspace();
 
 }  // namespace kernels

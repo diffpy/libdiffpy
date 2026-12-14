@@ -18,3 +18,5 @@
   current calculation. A ``PDFVariable`` lists the parameters that change
   together and their rates of change. This lets you request one derivative
   for a shared variable, such as the edge of a cubic cell.
+  With a CUDA kernel, the pair sums for derivatives also run on the device
+  when no pair mask is set.

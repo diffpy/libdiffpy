@@ -38,14 +38,12 @@ struct PDFDerivativeColumn {
   bool allPairs() const { return lattice || !widths.empty(); }
 };
 
-struct PDFDerivativeIndex;
 struct PairSumState;
 void pdfDerivativeSum(PDFPairSumArgs&, std::span<const PDFDerivativeColumn>,
                       PairSumState&);
 
-void debyeDerivativeSum(const DebyePairSumArgs&,
-                        std::span<const PDFDerivativeColumn>,
-                        PDFDerivativeIndex&);
+void debyeDerivativeSum(DebyePairSumArgs&, std::span<const PDFDerivativeColumn>,
+                        PairSumState&);
 
 /// Pair geometry before reducing the direction and the two displacements.
 struct PairDetail : Pair {

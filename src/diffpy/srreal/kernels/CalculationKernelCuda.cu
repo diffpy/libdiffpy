@@ -310,9 +310,37 @@ struct Tangent {
   double dd, dw, da;
 };
 
+struct DebyeFactors {
+  const int *typeofsite, *curve;
+  const double *occ, *sf;
+  const float* logsf;
+
+  __device__ double occupancy(int site) const { return occ[typeofsite[site]]; }
+
+  // At an empty end only the occupancy derivative survives. Its cutoff
+  // and scattering factors are those for unit occupancy.
+  template <bool Derivative>
+  __device__ double weight(int type) const {
+    return Derivative && occ[type] == 0. ? 1. : occ[type];
+  }
+};
+
+__device__ double occupancyPartial(const double* sfsite,
+                                   const PDFDerivativeTerm& c, int other) {
+  return c.sf * sfsite[other];
+}
+
+__device__ double occupancyPartial(const DebyeFactors& f,
+                                   const PDFDerivativeTerm& c, int other) {
+  if (f.occupancy(other) == 0.) return 0.;
+  const double occ = f.occupancy(c.site);
+  return occ == 0. ? 1. : 1. / occ;
+}
+
+template <class Factors>
 __device__ void addSiteTangents(Tangent& t, const PairGeometryArgs& g,
                                 const PairDetail& p, const Gradients& grad,
-                                const double* sfsite,
+                                const Factors& factors,
                                 const PDFDerivativeTerm* terms,
                                 const size_t* starts, int i) {
   const int ends = 1 + (p.site0 == p.site1);
@@ -321,7 +349,7 @@ __device__ void addSiteTangents(Tangent& t, const PairGeometryArgs& g,
     switch (c.kind) {
       case PDFDerivativeTerm::Occupancy: {
         const int other = p.site0 == c.site ? p.site1 : p.site0;
-        t.da += ends * c.rate * (c.sf * sfsite[other]);
+        t.da += ends * c.rate * occupancyPartial(factors, c, other);
         break;
       }
       case PDFDerivativeTerm::Uiso:
@@ -345,8 +373,9 @@ __device__ double dot(double3 a, double3 b) {
   return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
+template <class Factors>
 __device__ Tangent pairTangent(const PairGeometryArgs& g, const PairDetail& p,
-                               const Gradients& grad, const double* sfsite,
+                               const Gradients& grad, const Factors& factors,
                                const DerivativeData& data,
                                const DerivativeItem& item, int j, int first,
                                int second) {
@@ -371,9 +400,9 @@ __device__ Tangent pairTangent(const PairGeometryArgs& g, const PairDetail& p,
   }
   const size_t n = item.sites ? item.sites : g.cntsites;
   const auto* starts = data.starts + item.offset + j * (n + 1);
-  addSiteTangents(t, g, p, grad, sfsite, data.terms, starts, first);
+  addSiteTangents(t, g, p, grad, factors, data.terms, starts, first);
   if (second >= 0)
-    addSiteTangents(t, g, p, grad, sfsite, data.terms, starts, second);
+    addSiteTangents(t, g, p, grad, factors, data.terms, starts, second);
   return t;
 }
 
@@ -382,10 +411,16 @@ struct PairRange {
   int site;
   long long count;
   size_t left, right, split;
+
+  __device__ long long pairIndex(DerivativeIndex index, long long k) const {
+    if (!index.first || site < 0) return k;
+    return size_t(k) < split ? left + k : index.reverse[right + k - split];
+  }
 };
 
-__device__ PairRange pairRange(const PairGeometryArgs& g, DerivativeIndex index,
-                               int site, long long count) {
+__host__ __device__ PairRange pairRange(const PairGeometryArgs& g,
+                                        DerivativeIndex index, int site,
+                                        long long count) {
   if (site < 0) return {site, count, 0, 0, 0};
   if (!g.translations) return {site, g.cntsites - 1, 0, 0, 0};
   const size_t left = index.first[site], right = index.second[site];
@@ -408,16 +443,12 @@ __device__ unsigned pairColumns(const PairGeometryArgs& g,
 /// first end only, and count a self image at both ends in addSiteTangents.
 __device__ PairDetail itemPair(const PairGeometryArgs& g,
                                const DerivativeData& data,
-                               const DerivativeItem& item, PairRange range,
+                               const DerivativeItem& item, int site,
                                long long k, ClusterPair cluster, int& first,
                                int& second) {
-  if (item.sites && g.translations) {
-    k = size_t(k) < range.split
-          ? range.left + k
-          : data.index.reverse[range.right + k - range.split];
-  } else if (item.sites) {
-    cluster = k < range.site ? ClusterPair{range.site, int(k)}
-                             : ClusterPair{int(k) + 1, range.site};
+  if (item.sites && !g.translations) {
+    cluster =
+      k < site ? ClusterPair{site, int(k)} : ClusterPair{int(k) + 1, site};
   }
   auto p = pairAt<PairDetail>(g, k, cluster);
   if (!p.ok) return p;
@@ -425,10 +456,10 @@ __device__ PairDetail itemPair(const PairGeometryArgs& g,
     first = p.site0;
     second = p.site0 != p.site1 ? p.site1 : -1;
   } else if (item.sites > 1 && p.site0 != p.site1) {
-    const int other = p.site0 == range.site ? p.site1 : p.site0;
+    const int other = p.site0 == site ? p.site1 : p.site0;
     for (int j = 0; j < item.sites; ++j) {
       if (data.sites[item.firstSite + j] != other) continue;
-      if (p.site0 != range.site) p.ok = false;
+      if (p.site0 != site) p.ok = false;
       second = j;
       break;
     }
@@ -576,8 +607,8 @@ __global__ void pdfDerivativePeaks(PairGeometryArgs g, PairWidthArgs w,
       }
       if (visit) {
         int first = s, second = -1;
-        const auto p =
-          itemPair(g, data, item, range, pair, cluster, first, second);
+        const auto k = range.pairIndex(data.index, pair);
+        const auto p = itemPair(g, data, item, site, k, cluster, first, second);
         if (p.ok)
           active = peakCoefficients(g, w, p, sfsite, data, item, first, second,
                                     columns, pk, coefficients + threadIdx.x);
@@ -648,33 +679,30 @@ struct DebyePair {
   Phase phase;
   Real sigma, amplitude;
   int type0, type1, kqstop;
+  unsigned active;
+};
+
+template <class Real>
+struct DebyeCoefficients {
+  Real c0, c1, c2;
 };
 
 template <class Real>
 struct DebyeBuffers {
   Buffer<DebyePair<Real>> pairs;
   Buffer<Real> factors;
+  Buffer<DebyeCoefficients<Real>> coefficients;
 };
 
-/// Set up the pairs of a chunk. logsf contains log(|sf|) for each type.
-template <class Real>
-__global__ void debyePairs(PairGeometryArgs g, PairWidthArgs w,
-                           const int* typeofsite, const int* curve,
-                           const double* occ, const double* sf,
-                           const float* logsf, QGrid grid, long long first,
-                           long long count, DebyePair<Real>* pairs) {
-  const long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= count) return;
-  const Pair p = pairAt(g, first + j);
-  if (!p.ok) {
-    pairs[j].kqstop = grid.kqlo;
-    return;
-  }
-  const double sigma = fwhmToSigma(widthOf(w, p.dist, p.msd));
-  const int tp0 = typeofsite[p.site0];
-  const int tp1 = typeofsite[p.site1];
+/// The value and all derivatives stop at the same Q point.
+template <class Real, bool Derivative>
+__device__ DebyePair<Real> debyePair(const Pair& p, double sigma,
+                                     const DebyeFactors& f, QGrid grid) {
+  const int tp0 = f.typeofsite[p.site0], tp1 = f.typeofsite[p.site1];
+  const double occ0 = f.weight<Derivative>(tp0),
+               occ1 = f.weight<Derivative>(tp1);
   const double amplitude = p.weight / p.dist;
-  DebyePair<Real> out;
+  DebyePair<Real> out{};
   if constexpr (std::is_same_v<Real, double>) {
     out.phase = p.dist;
   } else {
@@ -690,14 +718,16 @@ __global__ void debyePairs(PairGeometryArgs g, PairWidthArgs w,
   //     |amplitude * exp(-(sigma q)^2 / 2) * sf0 * sf1| <= prec.
   // Its logarithm in single precision finds where that may be, then the
   // terms themselves decide.
-  const double* sf0 = sf + (size_t)curve[tp0] * grid.nq;
-  const double* sf1 = sf + (size_t)curve[tp1] * grid.nq;
-  const float* lsf0 = logsf + (size_t)curve[tp0] * grid.nq;
-  const float* lsf1 = logsf + (size_t)curve[tp1] * grid.nq;
+  const size_t i0 = size_t(f.curve[tp0]) * grid.nq;
+  const size_t i1 = size_t(f.curve[tp1]) * grid.nq;
+  const double* sf0 = f.sf + i0;
+  const double* sf1 = f.sf + i1;
+  const float* lsf0 = f.logsf + i0;
+  const float* lsf1 = f.logsf + i1;
   const float decay = (float)(0.5 * sigma * sigma * grid.qstep * grid.qstep);
   const float limit = (grid.prec > 0.0)
                         ? (float)(log(grid.prec / fabs(amplitude)) -
-                                  log(fabs(occ[tp0])) - log(fabs(occ[tp1])))
+                                  log(fabs(occ0)) - log(fabs(occ1)))
                         : -800.0f;
   int kq = grid.kqlo;
   for (; kq < grid.kqhi; ++kq) {
@@ -706,25 +736,40 @@ __global__ void debyePairs(PairGeometryArgs g, PairWidthArgs w,
   }
   for (; kq < grid.kqhi; ++kq) {
     const double sq = sigma * (kq * grid.qstep);
-    const double term = amplitude * exp(-0.5 * sq * sq) * (sf0[kq] * occ[tp0]) *
-                        (sf1[kq] * occ[tp1]);
+    const double term =
+      amplitude * exp(-0.5 * sq * sq) * (sf0[kq] * occ0) * (sf1[kq] * occ1);
     if (fabs(term) <= grid.prec) break;
   }
   out.kqstop = kq;
-  pairs[j] = out;
+  return out;
+}
+
+template <class Real>
+__global__ void debyePairs(PairGeometryArgs g, PairWidthArgs w, DebyeFactors f,
+                           QGrid grid, long long first, long long count,
+                           DebyePair<Real>* pairs) {
+  const long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= count) return;
+  const Pair p = pairAt(g, first + j);
+  if (!p.ok) {
+    pairs[j].kqstop = grid.kqlo;
+    return;
+  }
+  const double sigma = fwhmToSigma(widthOf(w, p.dist, p.msd));
+  pairs[j] = debyePair<Real, false>(p, sigma, f, grid);
 }
 
 /// Apply each occupancy once per Q tile in the selected precision.
-template <class Real>
-__global__ void occupiedFactors(const double* sf, const int* curve,
-                                const double* occupancy, QGrid tile, int ntypes,
+template <bool Derivative, class Real>
+__global__ void occupiedFactors(DebyeFactors f, QGrid tile, int ntypes,
                                 Real* out) {
   const int span = tile.kqhi - tile.kqlo;
   const int q = blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= span) return;
   for (int t = blockIdx.y; t < ntypes; t += gridDim.y) {
     out[(size_t)t * span + q] =
-      Real(sf[(size_t)curve[t] * tile.nq + tile.kqlo + q] * occupancy[t]);
+      Real(f.sf[(size_t)f.curve[t] * tile.nq + tile.kqlo + q] *
+           f.weight<Derivative>(t));
   }
 }
 
@@ -732,14 +777,39 @@ __device__ double debyeSine(double distance, double q, int) {
   return sin(q * distance);
 }
 
-__device__ float debyeSine(unsigned long long turns, float, int kq) {
+__device__ float foldedPhase(unsigned long long turns, int kq, bool& reflect) {
   // Fold the phase to a quarter turn before converting to single precision.
   const long long phase = (long long)((unsigned long long)kq * turns);
   const long long quarter = 1LL << 62;
-  const long long folded = (phase > quarter || phase < -quarter)
-                             ? (long long)(0x8000000000000000ULL - phase)
-                             : phase;
-  return sinpif((float)folded * 0x1p-63f);
+  reflect = phase > quarter || phase < -quarter;
+  const long long folded =
+    reflect ? (long long)(0x8000000000000000ULL - phase) : phase;
+  return (float)folded * 0x1p-63f;
+}
+
+__device__ float debyeSine(unsigned long long turns, float, int kq) {
+  bool reflect;
+  return sinpif(foldedPhase(turns, kq, reflect));
+}
+
+__device__ void debyeSinCos(double distance, double q, int, double& s,
+                            double& c) {
+  sincos(q * distance, &s, &c);
+}
+
+__device__ void debyeSinCos(unsigned long long turns, float, int kq, float& s,
+                            float& c) {
+  bool reflect;
+  sincospif(foldedPhase(turns, kq, reflect), &s, &c);
+  if (reflect) c = -c;
+}
+
+template <class Real>
+__device__ Real debyeAmplitude(const DebyePair<Real>& p, Real q, const Real* sf,
+                               int span, int i) {
+  const Real sq = p.sigma * q;
+  return p.amplitude * exp(Real(-0.5) * sq * sq) *
+         sf[(size_t)p.type0 * span + i] * sf[(size_t)p.type1 * span + i];
 }
 
 /// Each thread adds one Q point for a contiguous subchunk of pairs.
@@ -757,12 +827,113 @@ __global__ void debyeTerms(const DebyePair<Real>* pairs, const Real* sf,
   for (int j = first; j < end; ++j) {
     if (kq >= pairs[j].kqstop) continue;
     const auto& p = pairs[j];
-    const Real sq = p.sigma * q;
-    sum += p.amplitude * exp(Real(-0.5) * sq * sq) *
-           sf[(size_t)p.type0 * span + i] * sf[(size_t)p.type1 * span + i] *
-           debyeSine(p.phase, q, kq);
+    sum += debyeAmplitude(p, q, sf, span, i) * debyeSine(p.phase, q, kq);
   }
   partial[(size_t)blockIdx.y * span + i] = sum;
+}
+
+/// Each item visits its site ranges in order, or one contiguous slice of
+/// the full list. Long ranges take several passes through the same buffer.
+struct DebyeChunk {
+  long long length, first;
+  int count;
+
+  __device__ long long pairIndex(const PairGeometryArgs& g,
+                                 const DerivativeData& data, int owner, int i,
+                                 int& offset) const {
+    long long k = first + i;
+    if (data.common) return owner * length + k;
+    const auto& item = data.items[owner];
+    for (offset = 0; offset < item.sites; ++offset) {
+      const int site = data.sites[item.firstSite + offset];
+      const auto range = pairRange(g, data.index, site, 0);
+      if (k < range.count) return range.pairIndex(data.index, k);
+      k -= range.count;
+    }
+    return -1;
+  }
+};
+
+template <class Real>
+__global__ void debyeDerivativePairs(PairGeometryArgs g, PairWidthArgs w,
+                                     DebyeFactors f, QGrid grid,
+                                     DerivativeData data, long long count,
+                                     DebyeChunk chunk, DebyePair<Real>* pairs,
+                                     DebyeCoefficients<Real>* coefficients) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= chunk.count) return;
+  const int owner = blockIdx.y;
+  const int index = owner * chunk.count + i;
+  pairs[index].kqstop = grid.kqlo;
+  const auto item = data.items[data.common ? 0 : owner];
+  int first = 0, second = -1;
+  const auto k = chunk.pairIndex(g, data, owner, i, first);
+  if (k < 0 || k >= count) return;
+  unsigned columns = (1u << item.columns) - 1;
+  ClusterPair cluster{};
+  if (data.common) {
+    columns = pairColumns(g, data, k, cluster);
+    if (!columns) return;
+  }
+  const int site = data.common ? -1 : data.sites[item.firstSite + first];
+  const auto p = itemPair(g, data, item, site, k, cluster, first, second);
+  if (!p.ok) return;
+  const auto grad = gradients(g, w, p, item);
+  const double sigma = fwhmToSigma(grad.w.width);
+  const bool empty = f.occupancy(p.site0) == 0. || f.occupancy(p.site1) == 0.;
+  unsigned active = 0;
+  for (; columns; columns &= columns - 1) {
+    const int j = __ffs(columns) - 1;
+    auto t = pairTangent(g, p, grad, f, data, item, j, first, second);
+    if (empty) t.dd = t.dw = 0.;
+    if (t.dd == 0. && t.dw == 0. && t.da == 0.) continue;
+    coefficients[index + j * chunk.count * gridDim.y] = {
+      Real(t.da - t.dd / p.dist), Real(t.dd),
+      Real(-sigma * t.dw / PAIR_SIGMA_TO_FWHM)};
+    active |= 1u << j;
+  }
+  if (!active) return;
+  auto pair = debyePair<Real, true>(p, sigma, f, grid);
+  pair.active = active;
+  pairs[index] = pair;
+}
+
+/// Carry each sum across passes without regrouping it. Unrolling gives
+/// each column its own accumulator even when only some pairs contribute.
+template <int Columns, class Real>
+__global__ void debyeDerivativeTerms(
+  DerivativeData data, const DebyePair<Real>* pairs,
+  const DebyeCoefficients<Real>* coefficients, const Real* sf, QGrid tile,
+  int count, double* rows) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int span = tile.kqhi - tile.kqlo;
+  if (i >= span) return;
+  const int kq = tile.kqlo + i;
+  const Real q = Real(kq * tile.qstep);
+  const int owner = blockIdx.y;
+  const auto item = data.items[data.common ? 0 : owner];
+  const int row = data.common ? owner * item.columns : item.row;
+  rows += size_t(row) * tile.nq + kq;
+  double sum[Columns]{};
+#pragma unroll
+  for (int j = 0; j < Columns; ++j)
+    if (j < item.columns) sum[j] = rows[j * tile.nq];
+  for (int k = owner * count; k < (owner + 1) * count; ++k) {
+    const auto& p = pairs[k];
+    if (kq >= p.kqstop) continue;
+    const Real a = debyeAmplitude(p, q, sf, span, i);
+    Real s, c;
+    debyeSinCos(p.phase, q, kq, s, c);
+#pragma unroll
+    for (int j = 0; j < Columns; ++j) {
+      if (Columns > 1 && !(p.active & (1u << j))) continue;
+      const auto v = coefficients[k + j * count * gridDim.y];
+      sum[j] += a * ((v.c0 + v.c2 * q * q) * s + v.c1 * q * c);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < Columns; ++j)
+    if (j < item.columns) rows[j * tile.nq] = sum[j];
 }
 
 /// Add the sums of the blocks of pairs in their order.
@@ -910,6 +1081,39 @@ void addPDFPairs(const PDFPairSumArgs& job) {
   for (int i = 0; i < job.npts; ++i) job.out[i] += result[i];
 }
 
+double* derivativeRows(DeviceState& m, const DerivativeBatch& batch, int npts) {
+  const int span = batch.nrows * npts;
+  double* total = m.total.zero(span);
+  return batch.slices == 1 ? total
+                           : m.partial.zero(size_t(batch.slices) * span);
+}
+
+void downloadDerivatives(DeviceState& m, const DerivativeBatch& batch,
+                         int npts) {
+  const int span = batch.nrows * npts;
+  if (batch.slices > 1) {
+    finishRows<<<blocksFor(span), THREADS>>>(m.partial.get(), batch.slices,
+                                             span, m.total.get());
+    check(cudaGetLastError(), "the reduction of the PDF derivatives");
+  }
+  if (span > m.resultSize) {
+    m.result.reset(new double[span]);
+    m.resultSize = span;
+  }
+  m.total.download(m.result.get(), span);
+  bool finite = true;
+  for (int j = 0; j < batch.nrows; ++j) {
+    const double* src = m.result.get() + j * npts;
+    double* dst = batch.rows[j];
+    for (int i = 0; i < npts; ++i) {
+      finite &= std::isfinite(src[i]);
+      dst[i] = src[i];
+    }
+  }
+  if (!finite)
+    throw std::runtime_error("nonfinite PDF derivative sum on the CUDA device");
+}
+
 template <bool Mixed>
 void addPDFDerivatives(const PDFPairSumArgs& job,
                        const DerivativeBatch& batch) {
@@ -920,35 +1124,51 @@ void addPDFDerivatives(const PDFPairSumArgs& job,
   const PeakGrid grid = {job.npts,   job.rlosteps, job.rstep,
                          job.height, job.cropped,  job.halfboundrel};
   const auto data = m.upload(batch, g.cntsites);
-  const int span = batch.nrows * job.npts;
-  double* total = m.total.zero(span);
-  double* rows =
-    batch.slices == 1 ? total : m.partial.zero(size_t(batch.slices) * span);
+  double* rows = derivativeRows(m, batch, job.npts);
   const int warps = batch.nitems * batch.slices;
   const size_t shared = batch.maxcolumns * THREADS * sizeof(Quadratic);
   pdfDerivativePeaks<Mixed><<<blocksFor(warps * WARP), THREADS, shared>>>(
     g, job.w, sfsite, grid, count, data, warps, rows);
   check(cudaGetLastError(), "the start of a PDF derivative kernel");
-  if (batch.slices > 1) {
-    finishRows<<<blocksFor(span), THREADS>>>(rows, batch.slices, span, total);
-    check(cudaGetLastError(), "the reduction of the PDF derivatives");
+  downloadDerivatives(m, batch, job.npts);
+}
+
+DebyeFactors uploadFactors(const DebyePairSumArgs& job, DeviceState& m) {
+  const int* typeofsite = m.typeofsite.upload(job.typeofsite, job.g.cntsites);
+  const int* curve = m.curve.upload(job.curve, job.ntypes);
+  const double* occ = m.occupancy.upload(job.occupancy, job.ntypes);
+  const size_t sfsize = (size_t)job.ncurves * job.nq;
+  const double* sf = m.sf.upload(job.sf, sfsize);
+  std::vector<float> logsf(sfsize);
+  for (size_t i = 0; i < sfsize; ++i) {
+    logsf[i] = (float)std::log(std::fabs(job.sf[i]));
   }
-  if (span > m.resultSize) {
-    m.result.reset(new double[span]);
-    m.resultSize = span;
+  const float* dlogsf = m.logsf.upload(logsf.data(), logsf.size());
+  return {typeofsite, curve, occ, sf, dlogsf};
+}
+
+int debyeTileSize(const DebyePairSumArgs& job) {
+  // Scratch is bounded even when each site has its own occupancy.
+  return std::min(job.kqhi - job.kqlo, std::max(1, (1 << 20) / job.ntypes));
+}
+
+template <bool Derivative, class Real, class Sum>
+void debyeTiles(const DebyePairSumArgs& job, DebyeBuffers<Real>& work,
+                DebyeFactors f, QGrid grid, const Sum& sum) {
+  const int tileSize = debyeTileSize(job);
+  Real* weighted = work.factors.reserve((size_t)tileSize * job.ntypes);
+  for (int lo = grid.kqlo; lo < grid.kqhi;) {
+    const int n = std::min(tileSize, grid.kqhi - lo);
+    QGrid tile = grid;
+    tile.kqlo = lo;
+    tile.kqhi = lo + n;
+    const dim3 factorBlocks(blocksFor(n), std::min(job.ntypes, 65535));
+    occupiedFactors<Derivative>
+      <<<factorBlocks, THREADS>>>(f, tile, job.ntypes, weighted);
+    check(cudaGetLastError(), "the occupied scattering factors");
+    sum(tile, weighted);
+    lo += n;
   }
-  m.total.download(m.result.get(), span);
-  bool finite = true;
-  for (int j = 0; j < batch.nrows; ++j) {
-    const double* src = m.result.get() + j * job.npts;
-    double* dst = batch.rows[j];
-    for (int i = 0; i < job.npts; ++i) {
-      finite &= std::isfinite(src[i]);
-      dst[i] = src[i];
-    }
-  }
-  if (!finite)
-    throw std::runtime_error("nonfinite PDF derivative sum on the CUDA device");
 }
 
 template <class Real>
@@ -960,53 +1180,98 @@ void addDebyePairs(const DebyePairSumArgs& job, DeviceState& m,
   const long long cntpairs = m.upload(job.g, g);
   if (!cntpairs) return;
   const QGrid grid = {job.nq, job.kqlo, job.kqhi, job.qstep, job.prec};
-  const int* typeofsite = m.typeofsite.upload(job.typeofsite, job.g.cntsites);
-  const int* curve = m.curve.upload(job.curve, job.ntypes);
-  const double* occ = m.occupancy.upload(job.occupancy, job.ntypes);
-  const size_t sfsize = (size_t)job.ncurves * job.nq;
-  const double* sf = m.sf.upload(job.sf, sfsize);
-  std::vector<float> logsf(sfsize);
-  for (size_t i = 0; i < sfsize; ++i) {
-    logsf[i] = (float)std::log(std::fabs(job.sf[i]));
-  }
-  const float* dlogsf = m.logsf.upload(logsf.data(), logsf.size());
+  const auto f = uploadFactors(job, m);
   const size_t chunk = (size_t)std::min(CHUNK, std::max(cntpairs, 1LL));
   auto* pairs = work.pairs.reserve(chunk);
   const size_t maxsub = (chunk + SUBCHUNK - 1) / SUBCHUNK;
-  // Scratch is bounded even when each site has its own occupancy.
-  const int tileSize = std::min(span, std::max(1, (1 << 20) / job.ntypes));
-  Real* weighted = work.factors.reserve((size_t)tileSize * job.ntypes);
+  const int tileSize = debyeTileSize(job);
   double* partial = m.partial.reserve(maxsub * tileSize);
   double* total = m.total.zero(span);
   for (long long first = 0; first < cntpairs; first += CHUNK) {
     const long long count = std::min(CHUNK, cntpairs - first);
     const int cntsub = (int)((count + SUBCHUNK - 1) / SUBCHUNK);
-    debyePairs<<<blocksFor(count), THREADS>>>(
-      g, job.w, typeofsite, curve, occ, sf, dlogsf, grid, first, count, pairs);
+    debyePairs<<<blocksFor(count), THREADS>>>(g, job.w, f, grid, first, count,
+                                              pairs);
     check(cudaGetLastError(), "the start of a kernel");
-    for (int lo = grid.kqlo; lo < grid.kqhi;) {
-      const int n = std::min(tileSize, grid.kqhi - lo);
-      QGrid tile = grid;
-      tile.kqlo = lo;
-      tile.kqhi = lo + n;
-      const dim3 factorBlocks(blocksFor(n), std::min(job.ntypes, 65535));
-      occupiedFactors<<<factorBlocks, THREADS>>>(sf, curve, occ, tile,
-                                                 job.ntypes, weighted);
-      check(cudaGetLastError(), "the occupied scattering factors");
-      const dim3 blocks(blocksFor(n), cntsub);
-      debyeTerms<<<blocks, THREADS>>>(pairs, weighted, tile, (int)count,
-                                      partial);
-      check(cudaGetLastError(), "the start of a kernel");
-      finishRows<<<blocksFor(n), THREADS>>>(partial, cntsub, n,
-                                            total + (lo - grid.kqlo));
-      check(cudaGetLastError(), "the reduction of the Debye sum");
-      lo += n;
-    }
+    debyeTiles<false>(
+      job, work, f, grid, [&](QGrid tile, const Real* weighted) {
+        const int n = tile.kqhi - tile.kqlo;
+        const dim3 blocks(blocksFor(n), cntsub);
+        debyeTerms<<<blocks, THREADS>>>(pairs, weighted, tile, (int)count,
+                                        partial);
+        check(cudaGetLastError(), "the start of a kernel");
+        finishRows<<<blocksFor(n), THREADS>>>(partial, cntsub, n,
+                                              total + (tile.kqlo - grid.kqlo));
+        check(cudaGetLastError(), "the reduction of the Debye sum");
+      });
   }
   check(cudaDeviceSynchronize(), "the Debye sum");
   std::vector<double> result(span);
   m.total.download(result.data(), span);
   for (int i = 0; i < span; ++i) job.out[job.kqlo + i] += result[i];
+}
+
+/// Number of pairs in the longest site group or slice.
+long long debyeRangeSize(const PairGeometryArgs& g,
+                         const DerivativeBatch& batch, long long count) {
+  const auto& d = batch.data;
+  if (d.common) return (count + batch.slices - 1) / batch.slices;
+  long long longest = 0;
+  for (int i = 0; i < batch.nitems; ++i) {
+    const auto& item = d.items[i];
+    long long n = 0;
+    for (int s = 0; s < item.sites; ++s) {
+      const int site = d.sites[item.firstSite + s];
+      n += pairRange(g, d.index, site, count).count;
+    }
+    longest = std::max(longest, n);
+  }
+  return longest;
+}
+
+template <class Real>
+void addDebyeDerivatives(const DebyePairSumArgs& job,
+                         const DerivativeBatch& batch, DeviceState& m,
+                         DebyeBuffers<Real>& work) {
+  if (job.kqlo >= job.kqhi) return;
+  PairGeometryArgs g;
+  const long long count = m.upload(job.g, g);
+  const long long length = debyeRangeSize(job.g, batch, count);
+  if (!length) return;
+  const auto data = m.upload(batch, g.cntsites);
+  const auto f = uploadFactors(job, m);
+  const QGrid grid = {job.nq, job.kqlo, job.kqhi, job.qstep, job.prec};
+  double* rows = derivativeRows(m, batch, job.nq);
+  // At most one chunk of pairs and four million coefficient triples.
+  const int owners = batch.nitems * batch.slices;
+  const auto limit = std::min(CHUNK, (4LL << 20) / batch.maxcolumns);
+  const int step = int(std::clamp(limit / owners, 1LL, length));
+  auto* pairs = work.pairs.reserve(owners * step);
+  auto* coefficients =
+    work.coefficients.reserve(owners * step * batch.maxcolumns);
+  for (long long first = 0; first < length; first += step) {
+    const int n = int(std::min<long long>(step, length - first));
+    const DebyeChunk chunk{length, first, n};
+    const dim3 blocks(blocksFor(n), owners);
+    debyeDerivativePairs<<<blocks, THREADS>>>(g, job.w, f, grid, data, count,
+                                              chunk, pairs, coefficients);
+    check(cudaGetLastError(), "the setup of the Debye derivative pairs");
+    debyeTiles<true>(job, work, f, grid, [&](QGrid tile, const Real* weighted) {
+      const dim3 terms(blocksFor(tile.kqhi - tile.kqlo), owners);
+      // Avoid reserving twelve accumulators for one row or for x, y, z, uiso.
+      if (batch.maxcolumns == 1)
+        debyeDerivativeTerms<1><<<terms, THREADS>>>(data, pairs, coefficients,
+                                                    weighted, tile, n, rows);
+      else if (batch.maxcolumns <= 4)
+        debyeDerivativeTerms<4><<<terms, THREADS>>>(data, pairs, coefficients,
+                                                    weighted, tile, n, rows);
+      else
+        debyeDerivativeTerms<DERIVATIVE_COLUMNS><<<terms, THREADS>>>(
+          data, pairs, coefficients, weighted, tile, n, rows);
+      check(cudaGetLastError(), "the sum of the Debye derivatives");
+    });
+  }
+  downloadDerivatives(m, batch, job.nq);
 }
 
 }  // namespace
@@ -1051,6 +1316,18 @@ PairSumStats cudaDebyePairSumMixed(const DebyePairSumArgs& a) {
   auto& state = static_cast<DeviceState&>(*a.workspace);
   addDebyePairs(a, state, state.debyeMixed);
   return {};
+}
+
+void cudaDebyeDerivativeSum(const DebyePairSumArgs& a,
+                            const DerivativeBatch& batch) {
+  auto& state = static_cast<DeviceState&>(*a.workspace);
+  addDebyeDerivatives(a, batch, state, state.debye);
+}
+
+void cudaDebyeDerivativeSumMixed(const DebyePairSumArgs& a,
+                                 const DerivativeBatch& batch) {
+  auto& state = static_cast<DeviceState&>(*a.workspace);
+  addDebyeDerivatives(a, batch, state, state.debyeMixed);
 }
 
 PairSumWorkspace* makeCudaWorkspace() { return new DeviceState; }

@@ -306,7 +306,7 @@ void PDFDerivatives<Calculator>::sumPairs(vector<QuantityType>& rv) {
   if constexpr (debye) {
     args.g = state.table.geometryArgs(structure, calc.mevaluatedrmin,
                                       calc.mevaluatedrmax);
-    kernels::debyeDerivativeSum(args, pairColumns, state.derivatives);
+    kernels::debyeDerivativeSum(args, pairColumns, state);
   } else {
     args.g =
       state.table.geometryArgs(structure, calc.rcalclo(), calc.rcalchi());
