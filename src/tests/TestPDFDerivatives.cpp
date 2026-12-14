@@ -102,6 +102,13 @@ TEST_CASE("TestPDFDerivatives::test_displacements", "[PDFDerivatives]") {
   for (const auto& row : calc.getPDFDerivatives(params)) CHECK(row == zero);
 }
 
+TEST_CASE("TestPDFDerivatives::test_displacement_limits", "[PDFDerivatives]") {
+  // Keep the peaks wide enough for finite differences at zero displacement.
+  auto setup =
+    withJeong([](auto& c) { c.setDoubleAttr("qbroad_seperable", 0.1); });
+  checkDisplacementLimits<PDFCalculator>(setup);
+}
+
 TEST_CASE("TestPDFDerivatives::test_crystal_displacements",
           "[PDFDerivatives]") {
   const auto crystal = asCrystal(*loadPeriodic("CaTiO3.stru"));

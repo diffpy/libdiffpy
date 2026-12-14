@@ -164,7 +164,7 @@ void PDFDerivatives<Calculator>::configure(span<const PDFParameter> parameters,
       if (site < 0 || site >= sites) fail("site index out of range");
       if (symmetry && c.kind != Column::Uiso)
         fail("site components require positions without symmetry expansion");
-      if (debye && c.kind != Column::Position &&
+      if (c.kind != Column::Position &&
           args.w.kind != kernels::PairWidthArgs::Constant &&
           !positiveDisplacement(*structure, site))
         fail("site displacement is not positive");

@@ -208,54 +208,8 @@ TEST_CASE("TestDebyePDFDerivatives::test_update", "[DebyePDFDerivatives]") {
 
 TEST_CASE("TestDebyePDFDerivatives::test_displacement_limits",
           "[DebyePDFDerivatives]") {
-  const auto s = asCluster(*mixedSites());
-  for (auto& atom : *s) {
-    atom.uij_cartn = R3::zeromatrix();
-    atom.anisotropy = false;
-  }
-  const DebyeSetup models[] = {setupJeong, setupDebyeWaller};
-  for (const auto& setup : models) {
-    DebyePDFCalculator calc;
-    setup(calc);
-    calc.eval(s);
-    for (const auto& name : DISPLACEMENTS)
-      checkUnavailable(calc, {name, 0}, "not positive");
-  }
   // Zero width leaves a moving sine term in the Debye sum.
-  checkDerivatives(s, siteParameters(POSITIONS, 0, 5), setupDebyeWaller);
-  DebyePDFCalculator calc;
-  setupConstant(calc);
-  calc.eval(s);
-  const auto params = siteParameters(DISPLACEMENTS, 0, 5);
-  for (const auto& p : params) REQUIRE(calc.hasPDFDerivative(p));
-  for (const auto& row : calc.getPDFDerivatives(params))
-    CHECK(row == QuantityType(calc.getRgrid().size(), 0.0));
-  // The real-space calculator still accepts zero displacements.
-  PDFCalculator pdf;
-  pdf.eval(s);
-  CHECK(pdf.hasPDFDerivative({"uiso", 0}));
-
-  // Exercise siteMSD directly through the batch sum. Per-bond updates
-  // require all three diagonal entries of an isotropic tensor to agree.
-  calc.setEvaluatorType(BASIC);
-  auto& atom = s->at(0);
-  atom.uij_cartn = 0.01 * R3::identity();
-  auto& u = atom.uij_cartn;
-  u(0, 0) = -0.01;
-  calc.setPeakWidthModelByType("jeong");
-  calc.eval(s);
-  checkUnavailable(calc, {"uiso", 0}, "not positive");
-  u(0, 0) = 0.01;
-  u(0, 2) = u(2, 0) = 0.02;
-  calc.eval(s);
-  CHECK(calc.hasPDFDerivative({"uiso", 0}));
-  atom.anisotropy = true;
-  for (double offdiag : {0.01, 0.02}) {
-    u(0, 2) = u(2, 0) = offdiag;
-    calc.eval(s);
-    checkUnavailable(calc, {"uiso", 0}, "not positive");
-    checkUnavailable(calc, {"u13", 0}, "not positive");
-  }
+  checkDisplacementLimits<DebyePDFCalculator>(setupDebyeWaller);
 }
 
 TEST_CASE("TestDebyePDFDerivatives::test_unavailable",

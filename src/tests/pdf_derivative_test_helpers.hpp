@@ -286,6 +286,61 @@ inline void checkUnavailable(auto& calc, const PDFParameter& p,
   }
 }
 
+template <class Calculator>
+void checkDisplacementLimits(const auto& positionSetup) {
+  const auto s = asCluster(*mixedSites());
+  for (auto& atom : *s) {
+    atom.uij_cartn = R3::zeromatrix();
+    atom.anisotropy = false;
+  }
+  const std::string reason = "site displacement is not positive";
+  const std::function<void(Calculator&)> models[] = {setupJeong,
+                                                     setupDebyeWaller};
+  for (const auto& setup : models) {
+    Calculator calc;
+    setup(calc);
+    calc.eval(s);
+    for (const auto& name : DISPLACEMENTS)
+      checkUnavailable(calc, {name, 0}, reason);
+    for (const auto& name : POSITIONS) CHECK(calc.hasPDFDerivative({name, 0}));
+  }
+  checkCalculatorDerivatives<Calculator>(s, siteParameters(POSITIONS, 0, 5),
+                                         positionSetup);
+  Calculator calc;
+  setupConstant(calc);
+  calc.eval(s);
+  const auto params = siteParameters(DISPLACEMENTS, 0, 5);
+  for (const auto& p : params) REQUIRE(calc.hasPDFDerivative(p));
+  const auto rows = calc.getPDFDerivatives(params);
+  REQUIRE(rows.size() == params.size());
+  for (const auto& row : rows)
+    CHECK(row == QuantityType(calc.getRgrid().size(), 0.0));
+
+  // Exercise siteMSD directly through the batch sum. Per-bond updates
+  // require all three diagonal entries of an isotropic tensor to agree.
+  calc.setEvaluatorType(BASIC);
+  auto& atom = s->at(0);
+  atom.uij_cartn = 0.01 * R3::identity();
+  auto& u = atom.uij_cartn;
+  u(0, 0) = -0.01;
+  calc.setPeakWidthModelByType("jeong");
+  calc.eval(s);
+  checkUnavailable(calc, {"uiso", 0}, reason);
+  CHECK(calc.hasPDFDerivative({"x", 0}));
+  u(0, 0) = 0.01;
+  u(0, 2) = u(2, 0) = 0.02;
+  calc.eval(s);
+  CHECK(calc.hasPDFDerivative({"uiso", 0}));
+  atom.anisotropy = true;
+  for (double offdiag : {0.01, 0.02}) {
+    u(0, 2) = u(2, 0) = offdiag;
+    calc.eval(s);
+    checkUnavailable(calc, {"uiso", 0}, reason);
+    checkUnavailable(calc, {"u13", 0}, reason);
+    CHECK(calc.hasPDFDerivative({"x", 0}));
+  }
+}
+
 inline void checkTranslation(auto& calc, const StructureAdapterPtr& s) {
   for (const auto& axis : POSITIONS) {
     INFO(axis);

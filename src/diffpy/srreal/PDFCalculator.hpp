@@ -72,8 +72,10 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   ///   at fixed lattice. The displacement parameter uiso shifts all three
   ///   diagonal entries of the Cartesian tensor together. Of the individual
   ///   elements u11, u22, u33, u12, u13, u23, only u11 affects an isotropic
-  ///   site. Off-diagonal elements vary in symmetric pairs. All displacement
-  ///   derivatives vanish with the constant width model.
+  ///   site. Off-diagonal elements vary in symmetric pairs. For displacement
+  ///   derivatives the Jeong and Debye-Waller models require positive Uxx at
+  ///   isotropic sites and a positive definite tensor at anisotropic sites.
+  ///   With constant width these derivatives are always zero.
   /// - With site = -1, a, b, c, alpha, beta, gamma vary the lattice at
   ///   fixed fractional positions and Cartesian tensors. Angle derivatives
   ///   are per degree. A baseline named "linear" must be the built-in

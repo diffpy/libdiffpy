@@ -78,13 +78,10 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
   bool hasPDFDerivative(const PDFParameter&) const noexcept;
   /// Derivatives of getPDF() on getRgrid(), one row per requested parameter
   /// in order, including repeats. See PDFCalculator::getPDFDerivatives for
-  /// the names, site indices and symmetry rules. Requires a current,
-  /// unpartitioned eval() with the built-in DebyePDFCalculator, a supported
-  /// structure adapter and a Jeong, Debye-Waller or constant width model.
-  /// There is no peak profile or baseline constraint. For displacement
-  /// derivatives the Jeong and Debye-Waller models require positive Uxx at
-  /// isotropic sites and a positive definite tensor at anisotropic sites.
-  /// With constant width these derivatives are always zero.
+  /// the names, site indices, displacement and symmetry rules. Requires a
+  /// current, unpartitioned eval() with the built-in DebyePDFCalculator, a
+  /// supported structure adapter and a Jeong, Debye-Waller or constant width
+  /// model. There is no peak profile or baseline constraint.
   ///
   /// The Q grid, each pair's precision cutoff index and the pair range
   /// stay fixed at evaluation. After setRstep() the derivatives use the
