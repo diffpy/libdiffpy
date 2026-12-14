@@ -25,3 +25,11 @@
   source lattice. The ``nometa`` wrapper preserves parameter availability.
   Use ``PDFCalculator::hasPDFDerivative`` to check whether a parameter is
   available for the current calculation.
+
+* ``DebyePDFCalculator`` now provides ``getPDFDerivatives`` and
+  ``hasPDFDerivative`` for the same parameters. With the Jeong and
+  Debye-Waller models, displacement derivatives require positive isotropic
+  displacement or a positive definite anisotropic tensor at the requested
+  site. Derivatives hold the Q grid, pair range and each pair's precision
+  cutoff fixed. Changing ``rstep`` resamples the derivatives without
+  requiring another ``eval()``.

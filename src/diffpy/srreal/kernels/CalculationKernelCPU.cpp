@@ -132,17 +132,10 @@ PairSumStats cpuPDFPairSum(const PDFPairSumArgs& a, GaussianWindow gaussian) {
 PairSumStats cpuDebyePairSum(const DebyePairSumArgs& a, DebyeSum debye) {
   if (a.kqlo >= a.kqhi) return {};
   auto group = [&](PairGroups& groups, const Pair& p, double width) {
-    const int t0 = a.typeofsite[p.site0], t1 = a.typeofsite[p.site1];
-    const auto typepair = std::int64_t(t0) * a.ntypes + t1;
-    groups.add(p.dist, fwhmToSigma(width), typepair, 1.0, p.weight);
+    groupDebyePair(a, groups, p, width, 1.0);
   };
   auto peak = [&](double* out, const PairGroups::Group& g) {
-    // Test the cutoff at the scale of one pair before multiplying by count.
-    const int t0 = int(g.tag / a.ntypes), t1 = int(g.tag % a.ntypes);
-    debye({out, a.kqlo, a.kqhi, a.qstep, g.dist, g.width, double(g.weight),
-           a.prec, a.sf + size_t(a.curve[t0]) * a.nq,
-           a.sf + size_t(a.curve[t1]) * a.nq, g.scale, a.occupancy[t0],
-           a.occupancy[t1]});
+    debye(debyeSumArgs(a, out, g, g.scale));
   };
   return sumPairs(a, a.nq, group, peak);
 }

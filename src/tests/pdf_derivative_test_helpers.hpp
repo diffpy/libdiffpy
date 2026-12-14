@@ -1,0 +1,443 @@
+/*****************************************************************************
+ *
+ * libdiffpy         Complex Modeling Initiative
+ *                   (c) 2026 The Trustees of Columbia University
+ *                   in the City of New York.  All rights reserved.
+ *
+ * See AUTHORS.rst for a list of people who contributed.
+ * See LICENSE.rst for license information.
+ *
+ ******************************************************************************
+ *
+ * Helpers for testing analytic PDF derivatives.
+ *
+ *****************************************************************************/
+
+#ifndef PDF_DERIVATIVE_TEST_HELPERS_HPP_INCLUDED
+#define PDF_DERIVATIVE_TEST_HELPERS_HPP_INCLUDED
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <diffpy/srreal/DebyePDFCalculator.hpp>
+#include <diffpy/srreal/PDFCalculator.hpp>
+#include <diffpy/srreal/ScaleEnvelope.hpp>
+
+#include "pair_test_helpers.hpp"
+
+namespace derivtests {
+using namespace diffpy::srreal;
+using namespace pairtests;
+
+using Parameters = std::vector<PDFParameter>;
+using Rows = std::vector<QuantityType>;
+const double KERNEL_TOLERANCE = 1e-12;
+const double FD_TOLERANCE = 1e-7;
+inline const Parameters JEONG = {
+  {"delta1"}, {"delta2"}, {"qbroad"}, {"qbroad_seperable"}};
+inline const std::vector<std::string> DISPLACEMENTS = {
+  "uiso", "u11", "u22", "u33", "u12", "u13", "u23"};
+inline const std::vector<std::string> POSITIONS = {"x", "y", "z"};
+inline const Parameters LATTICE = {{"a"},     {"b"},    {"c"},
+                                   {"alpha"}, {"beta"}, {"gamma"}};
+
+inline void setJeongAttributes(auto& calc) {
+  calc.setDoubleAttr("delta1", 0.3);
+  calc.setDoubleAttr("delta2", 1.2);
+  calc.setDoubleAttr("qbroad", 0.03);
+  calc.setDoubleAttr("qbroad_seperable", 0.02);
+}
+
+inline void setupRange(PDFCalculator& calc) {
+  // Keep the range off pair shells and the moving tails below FD precision.
+  calc.setRmax(8.731);
+  calc.setDoubleAttr("peakprecision", 1e-16);
+}
+
+inline void setupRange(DebyePDFCalculator& calc) {
+  // Cap the extension below the termination ripples alone. Keep both pair
+  // limits off the shells and the same Q grid for both perturbations.
+  calc.setMaxExtension(0.61);
+  calc.setRmin(1.34);
+  calc.setRmax(8.731);
+  calc.setDebyePrecision(0);
+}
+
+inline constexpr auto setupJeong = [](auto& calc) {
+  setupRange(calc);
+  setJeongAttributes(calc);
+};
+
+inline constexpr auto setupConstant = [](auto& calc) {
+  setupRange(calc);
+  calc.setPeakWidthModelByType("constant");
+  calc.setDoubleAttr("width", 0.21);
+};
+
+inline constexpr auto setupDebyeWaller = [](auto& calc) {
+  setupJeong(calc);
+  calc.setPeakWidthModelByType("debye-waller");
+};
+
+inline constexpr auto setupLarge = [](auto& calc) {
+  setupJeong(calc);
+  calc.setRmax(16.731);
+  calc.setQmax(25);
+  calc.setDoubleAttr("qdamp", 0.03);
+  calc.setDoubleAttr("scale", 1.2);
+};
+
+inline void checkFD(const std::string& name, const QuantityType& actual,
+                    const QuantityType& fd) {
+  // Relative to the largest absolute derivative, rejecting nonfinite values.
+  const double error = maxRelativeError(actual, fd);
+  INFO("FD " << name << " " << error);
+  CHECK(error <= FD_TOLERANCE);
+}
+
+inline void makeIsotropic(Atom& atom) {
+  const auto& u = atom.uij_cartn;
+  atom.uij_cartn = ((u(0, 0) + u(1, 1) + u(2, 2)) / 3) * R3::identity();
+  atom.anisotropy = false;
+}
+
+inline PeriodicStructureAdapterPtr mixedSites() {
+  auto s = loadPeriodic("CaTiO3.stru");
+  // All sites in the file are anisotropic. Break the special positions too.
+  makeIsotropic(s->at(5));
+  s->at(0).xyz_cartn += R3::Vector(0.13, 0.21, 0.17);
+  s->at(5).xyz_cartn += R3::Vector(-0.17, 0.08, 0.15);
+  REQUIRE(s->siteAnisotropy(0));
+  REQUIRE_FALSE(s->siteAnisotropy(5));
+  return s;
+}
+
+inline PeriodicStructureAdapterPtr singleSite() {
+  auto s = loadPeriodic("CaTiO3.stru");
+  s->erase(s->begin() + 1, s->end());
+  REQUIRE(s->countSites() == 1);
+  return s;
+}
+
+inline Parameters siteParameters(const std::vector<std::string>& names,
+                                 int first, int second) {
+  Parameters rv;
+  for (int i : {first, second})
+    for (const auto& name : names) rv.push_back({name, i});
+  return rv;
+}
+
+using Form = std::pair<std::string, StructureAdapterPtr>;
+
+inline std::vector<Form> siteForms(const PeriodicStructureAdapterPtr& s) {
+  return {{"cluster", asCluster(*s)},
+          {"nometa", nometa(s)},
+          {"nosymmetry", nosymmetry(s)},
+          {"wrapped crystal", nometa(nosymmetry(asCrystal(*s)))}};
+}
+
+// Perturb the source of a clone, keeping its wrappers and symmetry operations.
+inline AtomicStructureAdapter& sourceSites(StructureAdapter& s) {
+  if (auto* nm = dynamic_cast<NoMetaStructureAdapter*>(&s))
+    return sourceSites(*nm->getSourceStructure());
+  if (auto* ns = dynamic_cast<NoSymmetryStructureAdapter*>(&s))
+    return sourceSites(*ns->getSourceStructure());
+  return dynamic_cast<AtomicStructureAdapter&>(s);
+}
+
+// A fresh calculator avoids sharing models between the two perturbations.
+template <class Calculator = PDFCalculator>
+QuantityType centralDifference(
+  const StructureAdapterPtr& s, const auto& setup, double h, auto shift,
+  const std::function<void(Calculator&)>& after = {}) {
+  auto pdfAt = [&](double step) {
+    Calculator other;
+    setup(other);
+    auto copy = s->clone();
+    shift(other, sourceSites(*copy), step);
+    other.eval(copy);
+    if (after) after(other);
+    return other.getPDF();
+  };
+  auto plus = pdfAt(h);
+  const auto minus = pdfAt(-h);
+  REQUIRE(plus.size() == minus.size());
+  for (size_t j = 0; j < plus.size(); ++j)
+    plus[j] = (plus[j] - minus[j]) / (2 * h);
+  return plus;
+}
+
+using Cell = std::array<double, 6>;
+
+inline Cell cellOf(const PeriodicStructureAdapter& s) {
+  const auto& l = s.getLattice();
+  return {l.a(), l.b(), l.c(), l.alpha(), l.beta(), l.gamma()};
+}
+
+inline void changeCell(PeriodicStructureAdapter& s, const Cell& cell) {
+  // Convert positions alone so the Cartesian displacement tensors stay fixed.
+  for (auto& a : s) a.xyz_cartn = s.getLattice().fractional(a.xyz_cartn);
+  s.setLatPar(cell[0], cell[1], cell[2], cell[3], cell[4], cell[5]);
+  for (auto& a : s) a.xyz_cartn = s.getLattice().cartesian(a.xyz_cartn);
+}
+
+inline PeriodicStructureAdapterPtr triclinic() {
+  auto s = mixedSites();
+  changeCell(*s, {5.24, 5.82, 7.31, 81, 102, 74});
+  return s;
+}
+
+inline void shiftParameter(AtomicStructureAdapter& s, const PDFParameter& p,
+                           double h) {
+  if (p.site == -1) {
+    auto& periodic = dynamic_cast<PeriodicStructureAdapter&>(s);
+    auto cell = cellOf(periodic);
+    const auto it = std::ranges::find(LATTICE, p.name, &PDFParameter::name);
+    REQUIRE(it != LATTICE.end());
+    cell[it - LATTICE.begin()] += h;
+    changeCell(periodic, cell);
+    return;
+  }
+  if (p.name.size() == 1) {
+    s[p.site].xyz_cartn[p.name[0] - 'x'] += h;
+    return;
+  }
+  auto& u = s[p.site].uij_cartn;
+  if (p.name == "uiso") {
+    u += h * R3::identity();
+  } else {
+    const int i = p.name[1] - '1', j = p.name[2] - '1';
+    u(i, j) += h;
+    if (i != j) u(j, i) += h;
+  }
+}
+
+template <class Calculator>
+inline void checkCalculatorDerivatives(
+  const StructureAdapterPtr& s, const Parameters& parameters, const auto& setup,
+  bool zeroAngles = false, const std::function<void(Calculator&)>& after = {}) {
+  Calculator calc;
+  setup(calc);
+  calc.eval(s);
+  if (after) after(calc);
+  for (const auto& p : parameters) REQUIRE(calc.hasPDFDerivative(p));
+  const auto rows = calc.getPDFDerivatives(parameters);
+  REQUIRE(rows.size() == parameters.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& p = parameters[i];
+    INFO("parameter " << p.name << ", site " << p.site);
+    const bool width = p.site == -1 && calc.hasDoubleAttr(p.name);
+    const bool angle = !width && p.site == -1 && p.name.size() > 1;
+    double h = p.name[0] == 'u' ? 2e-7 : 3e-6;
+    if (angle) h = 4e-5;
+    if (width) h = 5e-5 * std::min(1.0, std::abs(calc.getDoubleAttr(p.name)));
+    const auto fd = centralDifference<Calculator>(
+      s, setup, h,
+      [&](auto& other, auto& source, double step) {
+        if (width)
+          other.setDoubleAttr(p.name, calc.getDoubleAttr(p.name) + step);
+        else
+          shiftParameter(source, p, step);
+      },
+      after);
+    REQUIRE(fd.size() == calc.getRgrid().size());
+    if (angle && zeroAngles) {
+      // The reference vanishes by symmetry. Bound the absolute errors.
+      const QuantityType zero(fd.size(), 0.0);
+      CHECK(maxRelativeError(rows[i], zero, 1.0) <= 1e-12);
+      CHECK(maxRelativeError(rows[i], fd, 1.0) <= 1e-8);
+    } else if (p.name[0] == 'u' && p.name != "uiso" && p.name != "u11" &&
+               !s->siteAnisotropy(p.site)) {
+      CHECK(fd == QuantityType(fd.size(), 0.0));
+      CHECK(rows[i] == fd);
+    } else {
+      REQUIRE(std::ranges::any_of(rows[i], [](double x) { return x != 0.0; }));
+      checkFD(p.name, rows[i], fd);
+    }
+  }
+}
+
+inline void addScaled(QuantityType& sum, const QuantityType& row,
+                      double scale) {
+  REQUIRE(sum.size() == row.size());
+  for (size_t i = 0; i < row.size(); ++i) sum[i] += scale * row[i];
+}
+
+inline void checkUnavailable(auto& calc, const PDFParameter& p,
+                             const std::string& reason) {
+  INFO("parameter " << p.name << ", site " << p.site << ", reason " << reason);
+  CHECK_FALSE(calc.hasPDFDerivative(p));
+  try {
+    calc.getPDFDerivatives({p});
+    FAIL("Unavailable derivative accepted");
+  } catch (const std::invalid_argument& e) {
+    const std::string message = e.what();
+    INFO(message);
+    CHECK(message.find(p.name) != std::string::npos);
+    CHECK(message.find(reason) != std::string::npos);
+  }
+}
+
+inline void checkTranslation(auto& calc, const StructureAdapterPtr& s) {
+  for (const auto& axis : POSITIONS) {
+    INFO(axis);
+    Parameters params;
+    for (int i = 0; i < s->countSites(); ++i) params.push_back({axis, i});
+    const QuantityType zero(calc.getRgrid().size(), 0.0);
+    QuantityType sum(zero);
+    double largest = 0;
+    for (const auto& row : calc.getPDFDerivatives(params)) {
+      addScaled(sum, row, 1.0);
+      for (double x : row) largest = std::max(largest, std::abs(x));
+    }
+    REQUIRE(largest > 0.0);
+    CHECK(maxRelativeError(sum, zero, largest) <= KERNEL_TOLERANCE);
+  }
+}
+
+template <class Calculator>
+void checkCubicScaling() {
+  const auto s = loadPeriodic("Ni.stru");
+  Calculator calc;
+  setupJeong(calc);
+  calc.eval(s);
+  const auto rows = calc.getPDFDerivatives({{"a"}, {"b"}, {"c"}});
+  const auto cell = cellOf(*s);
+  QuantityType sum(calc.getRgrid().size(), 0.0);
+  for (int i = 0; i < 3; ++i) addScaled(sum, rows[i], cell[i]);
+  const auto fd = centralDifference<Calculator>(
+    s, setupJeong, 1e-6, [&](auto&, auto& source, double h) {
+      Cell scaled = cell;
+      for (int i = 0; i < 3; ++i) scaled[i] *= 1 + h;
+      changeCell(dynamic_cast<PeriodicStructureAdapter&>(source), scaled);
+    });
+  checkFD("cubic_scale", sum, fd);
+}
+
+inline void checkRows(const Rows& rows, const Rows& expected) {
+  REQUIRE(rows.size() == expected.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    INFO("column " << i);
+    CHECK(maxRelativeError(rows[i], expected[i]) <= KERNEL_TOLERANCE);
+  }
+}
+
+// Compare a fast update with a full calculation on this kernel and on scalar.
+// Differentiation must leave the value and the next fast update intact.
+template <class Calculator = PDFCalculator>
+inline void checkUpdate(const PeriodicStructureAdapterPtr& s, int site,
+                        const Parameters& params, const auto& setup) {
+  KernelGuard guard;
+  auto moved = std::static_pointer_cast<PeriodicStructureAdapter>(s->clone());
+  moved->at(site).xyz_cartn[2] += 0.023;
+  auto full = [&] {
+    Calculator fresh;
+    setup(fresh);
+    fresh.eval(moved);
+    return fresh.getPDFDerivatives(params);
+  };
+  setCalculationKernel("scalar");
+  const auto reference = full();
+  REQUIRE(reference.size() == params.size());
+  testAllKernels([&] {
+    Calculator calc;
+    setup(calc);
+    calc.eval(s);
+    calc.eval(moved);
+    REQUIRE(calc.getEvaluatorTypeUsed() == OPTIMIZED);
+    const auto value = calc.value(), pdf = calc.getPDF();
+    const auto rows = calc.getPDFDerivatives(params);
+    checkRows(rows, full());
+    checkRows(rows, reference);
+    CHECK(rows == calc.getPDFDerivatives(params));
+    for (size_t i = 0; i < params.size(); ++i)
+      CHECK(rows[i] == calc.getPDFDerivatives({params[i]}).at(0));
+    CHECK(calc.value() == value);
+    CHECK(calc.getPDF() == pdf);
+    CHECK(calc.getEvaluatorType() == OPTIMIZED);
+    CHECK(calc.getEvaluatorTypeUsed() == OPTIMIZED);
+    calc.eval(s);
+    CHECK(calc.getEvaluatorTypeUsed() == OPTIMIZED);
+  });
+}
+
+// A perturbed 2x1x1 cell. Avoid nearly vanishing position columns, for
+// which the relative error of two summation orders is ill-conditioned.
+inline PeriodicStructureAdapterPtr largeCell() {
+  auto s = loadPeriodic("CaTiO3.stru", true);
+  const auto cell = cellOf(*s);
+  const int n = s->countSites();
+  s->setLatPar(2 * cell[0], cell[1], cell[2], 90, 90, 90);
+  for (int i = 0; i < n; ++i) {
+    Atom a = s->at(i);
+    a.xyz_cartn[0] += cell[0];
+    s->append(a);
+  }
+  for (int i = 0; i < s->countSites(); ++i)
+    for (int j = 0; j < 3; ++j)
+      s->at(i).xyz_cartn[j] += 0.15 * std::sin(3 * i + j);
+  return s;
+}
+
+inline bool sameBits(const QuantityType& a, const QuantityType& b) {
+  return std::ranges::equal(std::as_bytes(std::span(a)),
+                            std::as_bytes(std::span(b)));
+}
+
+template <class Calculator>
+inline void checkParallelColumns(const auto& setup) {
+  KernelGuard guard;
+  const auto s = largeCell();
+  Parameters params;
+  for (int i = 0; i < s->countSites(); ++i) {
+    for (const char* name : {"x", "y", "z", "uiso"})
+      params.push_back({name, i});
+  }
+  setCalculationKernel("scalar");
+  Calculator calc;
+  setup(calc);
+  calc.eval(s);
+  const auto reference = calc.getPDFDerivatives(params);
+  REQUIRE(reference.size() == params.size());
+  testAllKernels([&] {
+    const auto rows = calc.getPDFDerivatives(params);
+    const auto again = calc.getPDFDerivatives(params);
+    checkRows(rows, reference);
+    REQUIRE(again.size() == params.size());
+    for (size_t i = 0; i < params.size(); ++i)
+      CHECK(sameBits(rows[i], again[i]));
+    // A lone site is handled by a single worker, even for a long list.
+    for (int site : {0, 17, s->countSites() - 1}) {
+      const size_t first = 4 * site;
+      const auto one =
+        calc.getPDFDerivatives({params[first], params[first + 1],
+                                params[first + 2], params[first + 3]});
+      REQUIRE(one.size() == 4);
+      for (size_t k = 0; k < one.size(); ++k)
+        CHECK(sameBits(one[k], rows[first + k]));
+    }
+  });
+}
+
+struct CallerEnvelope : ScaleEnvelope {
+  const std::thread::id owner = std::this_thread::get_id();
+  mutable size_t calls = 0;
+  double operator()(const double& r) const override {
+    if (owner != std::this_thread::get_id())
+      throw std::logic_error("envelope on worker");
+    ++calls;
+    return ScaleEnvelope::operator()(r);
+  }
+};
+
+}  // namespace derivtests
+
+#endif

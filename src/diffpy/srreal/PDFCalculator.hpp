@@ -27,6 +27,7 @@
 #include <diffpy/srreal/PeakProfile.hpp>
 #include <diffpy/srreal/PeakWidthModel.hpp>
 #include <diffpy/srreal/PDFBaseline.hpp>
+#include <diffpy/srreal/PDFParameter.hpp>
 #include <diffpy/srreal/PDFEnvelope.hpp>
 #include <diffpy/srreal/ScatteringFactorTable.hpp>
 
@@ -37,14 +38,7 @@ namespace srreal {
 
 namespace kernels {
 struct PDFPairSumArgs;
-struct PDFDerivativeColumn;
 }  // namespace kernels
-
-/// A parameter with respect to which PDFCalculator differentiates the PDF.
-struct PDFParameter {
-  std::string name;
-  int site = -1;  // site index for parameters of one site, -1 otherwise
-};
 
 class DLL_EXPORT PDFCalculator : public PairQuantity,
                                  public PeakWidthModelOwner,
@@ -166,11 +160,11 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   virtual void restorePartialValue();
 
  private:
+  template <class>
+  friend struct PDFDerivatives;
+
   // methods - calculation specific
   const char* configurePDFPairSum(kernels::PDFPairSumArgs&) const;
-  void configurePDFDerivatives(kernels::PDFPairSumArgs&,
-                               std::span<const PDFParameter>,
-                               std::span<kernels::PDFDerivativeColumn>) const;
   QuantityType extendedRDF(std::span<const double> sum) const;
   QuantityType extendedRDFperR(std::span<const double> sum,
                                const QuantityType& rgrid) const;

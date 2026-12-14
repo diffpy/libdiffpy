@@ -33,6 +33,10 @@
 namespace diffpy {
 namespace srreal {
 
+namespace kernels {
+struct DebyePairSumArgs;
+}  // namespace kernels
+
 class DLL_EXPORT BaseDebyeSum : public PairQuantity,
                                 public PeakWidthModelOwner {
  public:
@@ -71,6 +75,8 @@ class DLL_EXPORT BaseDebyeSum : public PairQuantity,
   /// addAllPairContributions for derived classes that keep the
   /// addPairContribution of this class.
   bool addAllPairsOfDebyeSum();
+  const char* configureDebyePairSum(kernels::DebyePairSumArgs&) const;
+  void scaleF(QuantityType&) const;
   // support for PQEvaluatorOptimized
   virtual void stashPartialValue();
   virtual void restorePartialValue();

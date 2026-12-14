@@ -42,6 +42,10 @@ void pdfDerivativeSum(const PDFPairSumArgs&,
                       std::span<const PDFDerivativeColumn>,
                       PDFDerivativeIndex&);
 
+void debyeDerivativeSum(const DebyePairSumArgs&,
+                        std::span<const PDFDerivativeColumn>,
+                        PDFDerivativeIndex&);
+
 /// Pair geometry before reducing the direction and the two displacements.
 struct PairDetail : Pair {
   int pos1;

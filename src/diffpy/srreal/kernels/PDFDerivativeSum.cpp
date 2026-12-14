@@ -26,7 +26,7 @@ namespace kernels {
 
 namespace {
 
-/// Sum the scaled tangents before evaluating the Gaussian window.
+/// Sum the tangents before evaluating a group.
 struct Tangents {
   double dd, dw;
 
@@ -82,10 +82,9 @@ Tangents pairTangents(const PDFDerivativeColumn& column,
   return {};
 }
 
-void addPeak(const PDFPairSumArgs& a, GaussianPolyWindow window, double* out,
-             const DerivativeGroups::Group& g) {
+void addGaussianPeak(const PDFPairSumArgs& a, GaussianPolyWindow window,
+                     double* out, const DerivativeGroups::Group& g) {
   const auto [sd, sw] = g.scale;
-  if (sd == 0.0 && sw == 0.0) return;
   const double half = a.halfboundrel * g.width;
   const int ilo = gridIndex(g.dist - half, a.rstep, a.rlosteps, 0, a.npts);
   const int ihi = gridIndex(g.dist + half, a.rstep, a.rlosteps, 1, a.npts);
@@ -162,35 +161,33 @@ struct Columns {
   }
 };
 
-void groupPair(const PDFPairSumArgs& a, const Columns& columns, long long k,
-               ClusterPair cluster, DerivativeGroups& groups) {
+template <class GroupPair>
+void groupTangents(const PairSumArgs& a, const Columns& columns, long long k,
+                   ClusterPair cluster, std::vector<DerivativeGroups>& groups,
+                   const GroupPair& groupPair) {
   const auto p = pairAt<PairDetail>(a.g, k, cluster);
   if (!p.ok) return;
   if (a.mask && !a.mask->getPairMask(p.site0, p.site1)) return;
   const auto w = widthGradient(a.w, p.dist, p.msd);
-  if (w.width <= 0.0) return;
   PairGradients grad;
   if (columns.moving || columns.tensors) grad.dist = p.r / p.dist;
   if (columns.moving) {
     grad.width = w.ddist * grad.dist;
     if (w.dmsd != 0.0) grad.width += w.dmsd * msdGradient(a.g, p, grad.dist);
   }
-  const double s = a.sfsite[p.site0] * a.sfsite[p.site1] * p.weight;
   for (size_t j = 0; j < columns.items.size(); ++j) {
-    const auto [dd, dw] = pairTangents(*columns.items[j], a.g, p, w, grad);
-    if (dd != 0.0 || dw != 0.0)
-      groups.add(p.dist, w.width, j, {s * dd, s * dw});
+    const auto t = pairTangents(*columns.items[j], a.g, p, w, grad);
+    if (t.dd != 0.0 || t.dw != 0.0) groupPair(groups[j], p, w.width, t);
   }
 }
 
-}  // namespace
-
-void pdfDerivativeSum(const PDFPairSumArgs& a,
-                      std::span<const PDFDerivativeColumn> columns,
-                      PDFDerivativeIndex& index) {
+template <class GroupPair, class AddPeak>
+void sumDerivatives(const PairSumArgs& a, int npts,
+                    std::span<const PDFDerivativeColumn> columns,
+                    PDFDerivativeIndex& index, const GroupPair& groupPair,
+                    const AddPeak& addPeak) {
   const long long count = pairCount(a.g);
-  if (!count) return;
-  const auto window = pairSumKernel(true).gaussianPolyWindow;
+  if (!count || !npts) return;
   Columns global;
   std::vector<Columns> sites;
   std::vector<std::pair<double*, double*>> repeats;
@@ -206,59 +203,98 @@ void pdfDerivativeSum(const PDFPairSumArgs& a,
   std::vector<std::vector<double>> partial(workers);
   std::atomic<size_t> next{0};
   runWorkers(workers, [&](int worker) {
-    DerivativeGroups groups;
+    // Separate tables per column keep the value's group key intact.
+    std::vector<DerivativeGroups> groups;
+    auto flush = [&](const Columns& list, const auto& output) {
+      for (size_t j = 0; j < list.items.size(); ++j) {
+        double* out = output(j);
+        for (const auto& g : groups[j].groups())
+          if (g.scale.dd != 0.0 || g.scale.dw != 0.0) addPeak(out, g);
+        groups[j].clear();
+      }
+    };
     // A worker owns a whole site. Scheduling cannot change its sum order.
     for (;;) {
       const auto i = next.fetch_add(1, std::memory_order_relaxed);
       if (i >= sites.size()) break;
       const auto& local = sites[i];
-      auto flush = [&] {
-        for (const auto& g : groups.groups())
-          addPeak(a, window, local.items[g.tag]->row, g);
-        groups.clear();
-      };
+      if (groups.size() < local.items.size()) groups.resize(local.items.size());
+      auto row = [&](size_t j) { return local.items[j]->row; };
       long long batch = 0;
       visitSite(a.g, index, local.items.front()->site,
                 [&](long long k, ClusterPair cluster) {
-                  groupPair(a, local, k, cluster, groups);
+                  groupTangents(a, local, k, cluster, groups, groupPair);
                   if (++batch == GROUP_BATCH) {
-                    flush();
+                    flush(local, row);
                     batch = 0;
                   }
                 });
-      flush();
+      flush(local, row);
     }
 
     if (global.items.empty()) return;
-    if (worker) partial[worker].resize(global.items.size() * a.npts);
+    groups.resize(global.items.size());
+    if (worker) partial[worker].resize(global.items.size() * npts);
     auto output = [&](size_t j) {
-      return worker ? partial[worker].data() + j * a.npts
-                    : global.items[j]->row;
+      return worker ? partial[worker].data() + j * npts : global.items[j]->row;
     };
     // Global columns have a fixed partition even in a mixed request.
     const auto stride = count / workers, rest = count % workers;
     const auto first = worker * stride + std::min<long long>(worker, rest);
     const auto last = first + stride + (worker < rest);
     for (auto begin = first; begin < last; begin += GROUP_BATCH) {
-      groups.clear();
       const auto end = std::min(begin + GROUP_BATCH, last);
       auto cluster = a.g.translations ? ClusterPair{} : ClusterPair::at(begin);
       for (auto k = begin; k < end; ++k) {
-        groupPair(a, global, k, cluster, groups);
+        groupTangents(a, global, k, cluster, groups, groupPair);
         if (!a.g.translations) cluster.next();
       }
-      for (const auto& g : groups.groups())
-        addPeak(a, window, output(g.tag), g);
+      flush(global, output);
     }
   });
   for (int w = 1; w < workers; ++w) {
     for (size_t j = 0; j < global.items.size(); ++j) {
       double* out = global.items[j]->row;
-      const double* row = partial[w].data() + j * a.npts;
-      for (int i = 0; i < a.npts; ++i) out[i] += row[i];
+      const double* row = partial[w].data() + j * npts;
+      for (int i = 0; i < npts; ++i) out[i] += row[i];
     }
   }
-  for (auto [to, from] : repeats) std::copy_n(from, a.npts, to);
+  for (auto [to, from] : repeats) std::copy_n(from, npts, to);
+}
+
+}  // namespace
+
+void pdfDerivativeSum(const PDFPairSumArgs& a,
+                      std::span<const PDFDerivativeColumn> columns,
+                      PDFDerivativeIndex& index) {
+  const auto window = pairSumKernel(true).gaussianPolyWindow;
+  auto group = [&](DerivativeGroups& groups, const Pair& p, double width,
+                   Tangents t) {
+    if (width <= 0.0) return;
+    const double s = a.sfsite[p.site0] * a.sfsite[p.site1] * p.weight;
+    groups.add(p.dist, width, 0, {s * t.dd, s * t.dw});
+  };
+  auto peak = [&](double* out, const DerivativeGroups::Group& g) {
+    addGaussianPeak(a, window, out, g);
+  };
+  sumDerivatives(a, a.npts, columns, index, group, peak);
+}
+
+void debyeDerivativeSum(const DebyePairSumArgs& a,
+                        std::span<const PDFDerivativeColumn> columns,
+                        PDFDerivativeIndex& index) {
+  const auto debye = pairSumKernel(true).debyeDerivative;
+  auto group = [&](DerivativeGroups& groups, const Pair& p, double width,
+                   Tangents t) {
+    // Even a pair of zero width contributes when its distance changes.
+    groupDebyePair(a, groups, p, width, t);
+  };
+  auto peak = [&](double* out, const DerivativeGroups::Group& g) {
+    const auto [sd, sw] = g.scale;
+    debye({debyeSumArgs(a, out, g, 1.0), -sd / g.dist, sd,
+           -g.width * sw / PAIR_SIGMA_TO_FWHM});
+  };
+  sumDerivatives(a, a.nq, columns, index, group, peak);
 }
 
 }  // namespace kernels

@@ -36,7 +36,7 @@
 #include <diffpy/Export.hpp>
 #include <diffpy/srreal/R3linalg.hpp>
 #include <diffpy/srreal/forwardtypes.hpp>
-#include <diffpy/srreal/kernels/CalculationKernelImpl.hpp>
+#include <diffpy/srreal/kernels/PairGeometry.hpp>
 
 namespace diffpy {
 namespace srreal {
@@ -222,6 +222,33 @@ class PairGroupsT {
 };
 
 using PairGroups = PairGroupsT<double>;
+
+/// Group at the precision cutoff of one pair, both for values and tangents.
+template <class Scale>
+void groupDebyePair(const DebyePairSumArgs& a, PairGroupsT<Scale>& groups,
+                    const Pair& p, double width, Scale scale) {
+  const int t0 = a.typeofsite[p.site0], t1 = a.typeofsite[p.site1];
+  const auto typepair = std::int64_t(t0) * a.ntypes + t1;
+  groups.add(p.dist, fwhmToSigma(width), typepair, scale, p.weight);
+}
+
+inline DebyeSumArgs debyeSumArgs(const DebyePairSumArgs& a, double* out,
+                                 const auto& g, double count) {
+  const int t0 = int(g.tag / a.ntypes), t1 = int(g.tag % a.ntypes);
+  return {out,
+          a.kqlo,
+          a.kqhi,
+          a.qstep,
+          g.dist,
+          g.width,
+          double(g.weight),
+          a.prec,
+          a.sf + std::size_t(a.curve[t0]) * a.nq,
+          a.sf + std::size_t(a.curve[t1]) * a.nq,
+          count,
+          a.occupancy[t0],
+          a.occupancy[t1]};
+}
 
 /// Peak width of the built-in models from the values of a bond.
 bool assignPairWidth(PairWidthArgs&, const PeakWidthModel&);

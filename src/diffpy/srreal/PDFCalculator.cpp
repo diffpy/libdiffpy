@@ -17,24 +17,17 @@
  *****************************************************************************/
 
 #include <bit>
-#include <stdexcept>
-#include <sstream>
 #include <cmath>
 #include <cassert>
-#include <limits>
-#include <string_view>
 #include <typeinfo>
 
 #include <diffpy/serialization.ipp>
 #include <diffpy/srreal/PDFCalculator.hpp>
 #include <diffpy/srreal/CroppedGaussianProfile.hpp>
 #include <diffpy/srreal/GaussianProfile.hpp>
-#include <diffpy/srreal/LinearBaseline.hpp>
-#include <diffpy/srreal/kernels/PairDerivatives.hpp>
 #include <diffpy/srreal/kernels/PairTable.hpp>
 #include <diffpy/srreal/kernels/CalculationKernelImpl.hpp>
 #include <diffpy/srreal/StructureAdapter.hpp>
-#include <diffpy/srreal/R3linalg.hpp>
 #include <diffpy/srreal/PDFUtils.hpp>
 #include <diffpy/mathutils.hpp>
 #include <diffpy/validators.hpp>
@@ -132,58 +125,6 @@ QuantityType PDFCalculator::getPDF() const {
   QuantityType pdf = this->getExtendedPDF();
   this->cutRipplePoints(pdf);
   return pdf;
-}
-
-bool PDFCalculator::hasPDFDerivative(const PDFParameter& p) const noexcept try {
-  kernels::PDFPairSumArgs args{};
-  kernels::PDFDerivativeColumn column{};
-  this->configurePDFDerivatives(args, {&p, 1}, {&column, 1});
-  return true;
-} catch (...) {
-  return false;
-}
-
-vector<QuantityType> PDFCalculator::getPDFDerivatives(
-  const vector<PDFParameter>& parameters) {
-  if (parameters.empty()) return {};
-  if (parameters.size() > size_t(numeric_limits<int>::max()))
-    throw length_error("Too many PDF derivatives.");
-  kernels::PDFPairSumArgs args{};
-  vector<kernels::PDFDerivativeColumn> columns(parameters.size());
-  this->configurePDFDerivatives(args, parameters, columns);
-  if (!args.npts) return vector<QuantityType>(parameters.size());
-
-  // Use the current geometry even after a fast update. Leave the evaluator's
-  // pair statistics and its CPU or device workspace alone.
-  args.g = mallpairs.pairsum->table.geometryArgs(*mstructure, this->rcalclo(),
-                                                 this->rcalchi());
-  args.mask = this->hasMask() ? this : nullptr;
-  vector<QuantityType> rv(columns.size());
-  for (size_t i = 0; i < columns.size(); ++i) {
-    rv[i].resize(args.npts);
-    columns[i].row = rv[i].data();
-  }
-  kernels::pdfDerivativeSum(args, columns, mallpairs.pairsum->derivatives);
-
-  // Evaluate user envelopes once, on the calling thread.
-  const auto grid = this->getExtendedRgrid();
-  const auto factors =
-    this->applyEnvelopes(grid, QuantityType(grid.size(), 1.0));
-  const int workers =
-    min(int(columns.size()), kernels::workerCount(kernels::pairCount(args.g)));
-  kernels::runWorkers(workers, [&](int worker) {
-    for (size_t i = worker; i < columns.size(); i += workers) {
-      auto pdf = this->extendedRDFperR(rv[i], grid);
-      if (columns[i].slope != 0.0)
-        for (size_t j = 0; j < pdf.size(); ++j)
-          pdf[j] += columns[i].slope * grid[j];
-      pdf = this->filterQRange(std::move(pdf));
-      for (size_t j = 0; j < pdf.size(); ++j) pdf[j] *= factors[j];
-      this->cutRipplePoints(pdf);
-      rv[i] = std::move(pdf);
-    }
-  });
-  return rv;
 }
 
 QuantityType PDFCalculator::getRDF() const {
@@ -520,98 +461,6 @@ const char* PDFCalculator::configurePDFPairSum(
   args.rlosteps = this->rcalcloSteps();
   args.rstep = this->getRstep();
   return nullptr;
-}
-
-void PDFCalculator::configurePDFDerivatives(
-  kernels::PDFPairSumArgs& args, span<const PDFParameter> parameters,
-  span<kernels::PDFDerivativeColumn> columns) const {
-  using Column = kernels::PDFDerivativeColumn;
-  size_t i = 0;
-  auto fail = [&](const char* reason) {
-    throw invalid_argument("PDF derivative '" + parameters[i].name +
-                           "': " + reason);
-  };
-  if (typeid(*this) != typeid(PDFCalculator)) fail("derived PDFCalculator");
-  if (mevaluator->isParallel()) fail("partitioned parallel evaluation");
-  if (!mstructure) fail("call eval() first");
-  if (const char* reason = this->configurePDFPairSum(args)) fail(reason);
-  if (!mevaluator->isValueCurrent(this->ticker()) || !mallpairs.pairsum ||
-      !mallpairs.pairsum->evaluated)
-    fail("call eval() with the current configuration first");
-  if (!kernels::PairTable::matches(*mallpairs.pairsum->evaluated, *mstructure))
-    fail("call eval() after modifying the structure");
-
-  const bool symmetry = kernels::PairTable::usesSymmetry(*mstructure);
-  const Lattice* cell = nullptr;
-  double slope = 0;
-  const int sites = this->countSites();
-  static constexpr string_view positions[] = {"x", "y", "z"};
-  static constexpr string_view tensors[] = {"u11", "u22", "u33",
-                                            "u12", "u13", "u23"};
-  static constexpr string_view lattice[] = {"a",     "b",    "c",
-                                            "alpha", "beta", "gamma"};
-  using G = kernels::WidthGradient;
-  using Width = pair<string_view, double G::*>;
-  static constexpr Width widths[] = {{"delta1", &G::ddelta1},
-                                     {"delta2", &G::ddelta2},
-                                     {"qbroad", &G::dqbroad},
-                                     {"qbroad_seperable", &G::dqbroadsep},
-                                     {"width", &G::dwidth}};
-  for (; i < parameters.size(); ++i) {
-    const auto& [name, site] = parameters[i];
-    auto& c = columns[i];
-    if (auto it = ranges::find(lattice, name); it != end(lattice)) {
-      if (site != -1) fail("lattice parameters take no site index");
-      if (!cell) {
-        cell = kernels::PairTable::sourceLattice(*mstructure);
-        if (!cell) fail("structure has no lattice");
-        if (symmetry) {
-          for (int j = 0; j < sites; ++j)
-            if (mstructure->siteAnisotropy(j))
-              fail(
-                "lattice derivatives with symmetry expansion require "
-                "isotropic sites");
-        }
-        if (mbaseline->type() == "linear") {
-          if (typeid(*mbaseline) != typeid(LinearBaseline))
-            fail("unsupported custom linear baseline");
-          slope = static_cast<const LinearBaseline&>(*mbaseline).getSlope();
-        }
-      }
-      c.kind = Column::Lattice;
-      c.component = int(it - lattice);
-      c.lattice = kernels::latticeTangent(
-        *cell, static_cast<kernels::LatticeParameter>(c.component));
-      // The partial number density varies inversely with cell volume.
-      const auto& M = c.lattice;
-      c.slope = -slope * (M(0, 0) + M(1, 1) + M(2, 2));
-    } else if (auto w = ranges::find(widths, name, &Width::first);
-               w != end(widths)) {
-      if (site != -1) fail("width parameters take no site index");
-      c.kind = Column::Width;
-      c.width = w->second;
-      using Model = kernels::PairWidthArgs;
-      if (args.w.kind !=
-          (c.width == &G::dwidth ? Model::Constant : Model::Jeong))
-        fail("not an attribute of the current peak width model");
-    } else {
-      if (name == "uiso")
-        c.kind = Column::Uiso;
-      else if (auto axis = ranges::find(positions, name);
-               axis != end(positions)) {
-        c.kind = Column::Position;
-        c.component = int(axis - positions);
-      } else if (auto u = ranges::find(tensors, name); u != end(tensors)) {
-        c.kind = Column::Uij;
-        c.component = int(u - tensors);
-      } else
-        fail("unknown PDF parameter");
-      if (site < 0 || site >= sites) fail("site index out of range");
-      if (symmetry && c.kind != Column::Uiso)
-        fail("site components require positions without symmetry expansion");
-      c.site = site;
-    }
-  }
 }
 
 void PDFCalculator::stashPartialValue() {
