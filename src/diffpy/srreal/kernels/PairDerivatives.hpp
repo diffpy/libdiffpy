@@ -14,7 +14,10 @@
 
 #include <cmath>
 #include <numbers>
+#include <optional>
 #include <span>
+#include <utility>
+#include <vector>
 
 #include <diffpy/srreal/Lattice.hpp>
 #include <diffpy/srreal/kernels/PairGeometry.hpp>
@@ -25,18 +28,29 @@ namespace kernels {
 
 struct WidthGradient;
 
-/// One output column. Site parameters affect only pairs with that site.
-struct PDFDerivativeColumn {
-  enum Kind { Width, Uiso, Uij, Position, Lattice, Occupancy } kind;
+/// A site parameter and its rate of change with respect to a fit variable.
+struct PDFDerivativeTerm {
+  enum Kind { Uiso, Uij, Position, Occupancy } kind;
   int site = -1;
-  /// Position axis, tensor index (xx, yy, zz, xy, xz, yz) or lattice parameter.
+  double rate = 1.0;
+  /// Position axis, tensor index (xx, yy, zz, xy, xz, yz).
   int component = 0;
-  double WidthGradient::* width = nullptr;
   /// Real-space scattering factor before multiplying by site occupancy.
   double sf = 0.0;
-  R3::Matrix lattice;
+
+  bool operator==(const PDFDerivativeTerm&) const = default;
+};
+
+/// Contributions to one row of the derivative sum.
+struct PDFDerivativeColumn {
+  std::vector<PDFDerivativeTerm> terms;
+  std::vector<std::pair<double WidthGradient::*, double>> widths;
+  /// Combined change of the lattice at fixed fractional coordinates.
+  std::optional<R3::Matrix> lattice;
   double slope = 0.0;
   double* row = nullptr;
+
+  bool allPairs() const { return lattice || !widths.empty(); }
 };
 
 struct PDFDerivativeIndex;
@@ -81,8 +95,12 @@ struct WidthGradient {
   double dwidth = 0.0;
 };
 
+#ifdef __GNUC__
+[[gnu::always_inline]]
+#endif
 inline WidthGradient widthGradient(const PairWidthArgs& w, double dist,
-                                   double msd) {
+                                   double msd, bool moving = true,
+                                   bool widthParameters = true) {
   // Keep the exact width used for grouping and windowing the value.
   WidthGradient g{widthOf(w, dist, msd)};
   if (w.kind == PairWidthArgs::Constant) {
@@ -103,12 +121,16 @@ inline WidthGradient widthGradient(const PairWidthArgs& w, double dist,
 
   const double root = std::sqrt(corr);
   const double dw = debyeWallerWidth(msd);
+  g.dmsd = 0.5 * root * dw / msd;
+  if (!moving && !widthParameters) return g;
   const double dwdcorr = 0.5 * dw / root;
   const double qr = w.qbroad * dist;
-  const double dcorrddist =
-    (w.delta1 + 2 * w.delta2 / dist) / (dist * dist) + 2 * qr * w.qbroad;
-  g.ddist += dwdcorr * dcorrddist;
-  g.dmsd = 0.5 * root * dw / msd;
+  if (moving) {
+    const double dcorrddist =
+      (w.delta1 + 2 * w.delta2 / dist) / (dist * dist) + 2 * qr * w.qbroad;
+    g.ddist += dwdcorr * dcorrddist;
+  }
+  if (!widthParameters) return g;
   g.ddelta1 = -dwdcorr / dist;
   g.ddelta2 = g.ddelta1 / dist;
   g.dqbroad = dwdcorr * 2 * qr * dist;

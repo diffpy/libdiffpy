@@ -250,7 +250,7 @@ TEST_CASE("TestDebyePDFDerivatives::test_unavailable",
   const auto s = mixedSites();
   const PDFParameter p{"delta1"};
   DebyePDFCalculator calc;
-  CHECK(calc.getPDFDerivatives({}).empty());
+  CHECK(calc.getPDFDerivatives(Parameters{}).empty());
   checkUnavailable(calc, p, "eval()");
   calc.eval(s);
   checkUnavailable(calc, {"unknown"}, "unknown PDF parameter");
@@ -313,6 +313,46 @@ TEST_CASE("TestDebyePDFDerivatives::test_mixed_envelopes",
 TEST_CASE("TestDebyePDFDerivatives::test_envelope_availability",
           "[DebyePDFDerivatives]") {
   checkEnvelopeAvailability<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_variables", "[DebyePDFDerivatives]") {
+  checkMixedVariables<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_variable_fd",
+          "[DebyePDFDerivatives]") {
+  checkVariableFD<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_variable_groups",
+          "[DebyePDFDerivatives]") {
+  checkVariableGroups<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_variable_availability",
+          "[DebyePDFDerivatives]") {
+  checkVariableAvailability<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_variable_cutoff",
+          "[DebyePDFDerivatives]") {
+  auto s = asCluster(*loadPeriodic("Ni.stru"));
+  for (auto& atom : *s) atom.uij_cartn = 0.06 * R3::identity();
+  s->at(0).occupancy = 0.0;
+  s->at(1).occupancy = 0.73;
+  const PDFVariable mixed = {{{"x", 0}, 0.5},
+                             {{"occupancy", 0}, 1.0},
+                             {{"uiso", 1}, 0.4},
+                             {{"occupancy", 1}, -0.2}};
+  DebyePDFCalculator calc;
+  for (double precision : {calc.getDebyePrecision(), 0.0}) {
+    INFO(precision);
+    calc.setDebyePrecision(precision);
+    calc.eval(s);
+    auto global = mixed;
+    global.push_back({{"delta2"}, 0.4});
+    checkVariableSums(calc, {mixed, global});
+  }
 }
 
 TEST_CASE("TestDebyePDFDerivatives::test_empty", "[DebyePDFDerivatives]") {

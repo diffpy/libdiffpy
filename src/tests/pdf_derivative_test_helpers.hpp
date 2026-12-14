@@ -826,6 +826,204 @@ void checkEnvelopeAvailability() {
                      "envelope parameters take no site index");
 }
 
+using Variables = std::vector<PDFVariable>;
+
+inline Rows checkVariableSums(auto& calc, const Variables& variables) {
+  Parameters params;
+  for (const auto& v : variables)
+    for (const auto& [p, rate] : v) params.push_back(p);
+  const auto plain = calc.getPDFDerivatives(params);
+  const auto rows = calc.getPDFDerivatives(variables);
+  REQUIRE(rows.size() == variables.size());
+  const auto n = calc.getPDF().size();
+  size_t k = 0;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    INFO("variable " << i);
+    const auto& v = variables[i];
+    if (v.size() == 1 && v.front().second == 1.0)
+      CHECK(sameBits(rows[i], plain.at(k)));
+    QuantityType sum(n, 0.0);
+    for (const auto& [p, rate] : v) addScaled(sum, plain.at(k++), rate);
+    if (v.empty()) {
+      CHECK(rows[i] == sum);
+    } else {
+      const double error = maxRelativeError(rows[i], sum);
+      INFO("Weighted sum " << error);
+      CHECK(error <= KERNEL_TOLERANCE);
+    }
+  }
+  return rows;
+}
+
+template <class Calculator>
+void checkMixedVariables() {
+  const auto s = mixedSites();
+  s->at(0).occupancy = 0.41;
+  const auto crystal = asCrystal(*s);
+  for (auto& atom : *crystal) makeIsotropic(atom);
+  REQUIRE(crystal->siteMultiplicity(0) > 1);
+  const Form forms[] = {
+    {"cluster", asCluster(*s)}, {"periodic", s}, {"crystal", crystal}};
+  const std::function<void(Calculator&)> models[] = {
+    setupJeong, setupDebyeWaller, setupConstant};
+  for (const auto& [name, form] : forms) {
+    INFO(name);
+    for (const auto& setup : models) {
+      Calculator calc;
+      setup(calc);
+      calc.setPairMask(0, 5, false);
+      calc.setDoubleAttr("qdamp", 0.03);
+      calc.setQmax(23);
+      calc.eval(form);
+      PDFVariable mixed = {{{"scale"}, 0.6},     {{"occupancy", 0}, -0.7},
+                           {{"uiso", 5}, 0.025}, {{"occupancy", 5}, 0.3},
+                           {{"qdamp"}, 0.2},     {{"uiso", 5}, -0.01}};
+      if (name != "cluster") {
+        mixed.push_back({{"a"}, 0.5});
+        mixed.push_back({{"gamma"}, -0.3});
+      }
+      if (name != "crystal") {
+        mixed.push_back({{"z", 5}, -0.4});
+        mixed.push_back({{"u12", 0}, 0.07});
+      }
+      if (calc.hasPDFDerivative({"delta2"})) {
+        mixed.push_back({{"delta2"}, 1.2});
+        mixed.push_back({{"qbroad"}, -0.22});
+      }
+      if (calc.hasPDFDerivative({"width"})) mixed.push_back({{"width"}, 0.4});
+      const PDFVariable envelopes = {{{"scale"}, 0.7}, {{"qdamp"}, -0.2}};
+      Variables vars = {mixed,
+                        {},
+                        envelopes,
+                        {{{"scale"}, 1.0}},
+                        {{{"occupancy", 0}, 1.0}},
+                        {{{"occupancy", 0}, 0.0},
+                         {{"uiso", 5}, 0.03},
+                         {{"occupancy", 5}, -0.2}}};
+      const auto rows = checkVariableSums(calc, vars);
+      CHECK(sameBits(rows[0], calc.getPDFDerivatives(Variables{mixed}).at(0)));
+    }
+  }
+}
+
+template <class Calculator>
+void checkVariableFD() {
+  const auto cubic = loadPeriodic("Ni.stru");
+  for (auto& atom : *cubic) atom.uij_cartn = 0.005 * R3::identity();
+  Calculator calc;
+  setupJeong(calc);
+  calc.eval(cubic);
+  const PDFVariable edge = {{{"a"}, 1.0}, {{"b"}, 1.0}, {{"c"}, 1.0}};
+  PDFVariable uiso;
+  for (int i = 0; i < cubic->countSites(); ++i)
+    uiso.push_back({{"uiso", i}, 1.0});
+  const auto rows = checkVariableSums(calc, {edge, uiso, {{{"a"}, 1.0}}});
+  const auto de = centralDifference<Calculator>(
+    cubic, setupJeong, 3e-6, [](auto&, auto& source, double h) {
+      auto& periodic = dynamic_cast<PeriodicStructureAdapter&>(source);
+      auto cell = cellOf(periodic);
+      for (int j = 0; j < 3; ++j) cell[j] += h;
+      changeCell(periodic, cell);
+    });
+  const auto du = centralDifference<Calculator>(
+    cubic, setupJeong, 2e-7, [](auto&, auto& source, double h) {
+      for (auto& atom : source) atom.uij_cartn += h * R3::identity();
+    });
+  checkFD("cubic edge", rows[0], de);
+  checkFD("common uiso", rows[1], du);
+
+  // The first fractional coordinate moves the atom along all three axes.
+  const auto s = triclinic();
+  const auto dr = s->getLattice().cartesian({1, 0, 0});
+  PDFVariable fractional;
+  for (int j = 0; j < 3; ++j) fractional.push_back({{POSITIONS[j], 0}, dr[j]});
+  calc.eval(s);
+  const auto df = centralDifference<Calculator>(
+    s, setupJeong, 5e-7, [](auto&, auto& source, double h) {
+      const auto& cell =
+        dynamic_cast<PeriodicStructureAdapter&>(source).getLattice();
+      auto f = cell.fractional(source[0].xyz_cartn);
+      f[0] += h;
+      source[0].xyz_cartn = cell.cartesian(f);
+    });
+  checkFD("fractional coordinate", checkVariableSums(calc, {fractional})[0],
+          df);
+}
+
+template <class Calculator>
+void checkVariableGroups() {
+  const auto s = largeCell();
+  const Form forms[] = {{"cluster", asCluster(*s)}, {"periodic", s}};
+  for (const auto& [name, form] : forms) {
+    INFO(name);
+    Calculator calc;
+    setupLarge(calc);
+    calc.eval(form);
+    auto moved = form->clone();
+    sourceSites(*moved)[0].xyz_cartn[0] += 0.012;
+    calc.eval(moved);
+    REQUIRE(calc.getEvaluatorTypeUsed() == OPTIMIZED);
+    const auto value = calc.value(), pdf = calc.getPDF();
+
+    // Tied sites share an internal pair and, in the cell, have self images.
+    PDFVariable uiso, occupancy, translation, even, odd;
+    for (int i = 0; i < moved->countSites(); ++i) {
+      uiso.push_back({{"uiso", i}, 1.0});
+      (i % 2 ? odd : even).push_back(uiso.back());
+      occupancy.push_back({{"occupancy", i}, moved->siteOccupancy(i)});
+      translation.push_back({{"x", i}, 1.0});
+    }
+    Variables vars = {occupancy,        uiso, even, odd, {{{"delta2"}, 1.0}},
+                      {{{"x", 0}, 1.0}}};
+    for (int i = 0; i < moved->countSites(); i += 2) {
+      vars.push_back({{{"x", i}, 0.5}, {{"x", i + 1}, 1.0}});
+      vars.push_back({{{"uiso", i + 1}, 0.2}, {{"occupancy", i}, -0.4}});
+    }
+    const auto rows = checkVariableSums(calc, vars);
+    // A single small group runs on one worker.
+    for (size_t i = 0; i < rows.size(); ++i)
+      CHECK(
+        sameBits(rows[i], calc.getPDFDerivatives(Variables{vars[i]}).at(0)));
+    const double error = maxRelativeError(rows[0], pdf);
+    INFO("Occupancy identity " << error);
+    CHECK(error <= KERNEL_TOLERANCE);
+    const auto shift = calc.getPDFDerivatives(Variables{translation});
+    CHECK(shift.at(0) == QuantityType(pdf.size(), 0.0));
+    CHECK(sameBits(calc.value(), value));
+    CHECK(sameBits(calc.getPDF(), pdf));
+    CHECK(calc.getEvaluatorType() == OPTIMIZED);
+    CHECK(calc.getEvaluatorTypeUsed() == OPTIMIZED);
+    calc.eval(form);
+    CHECK(calc.getEvaluatorTypeUsed() == OPTIMIZED);
+  }
+}
+
+template <class Calculator>
+void checkVariableAvailability() {
+  Calculator calc;
+  const PDFVariable env = {{{"scale"}, 1.0}, {{"qdamp"}, -0.5}};
+  const QuantityType zero(calc.getPDF().size(), 0.0);
+  CHECK(calc.getPDFDerivatives(Variables{env, {}}) == Rows(2, zero));
+  CHECK(calc.getEvaluatorTypeUsed() == NONE);
+  const Variables vars = {
+    env,
+    {{{"scale"}, 1.0}, {{"x", 0}, 0.0}, {{"bad"}, 0.0}, {{"uiso", -1}, 1.0}},
+    {{{"a", 0}, 1.0}}};
+  auto message = [&](const PDFParameter& p) {
+    try {
+      calc.getPDFDerivatives({p});
+      FAIL("Unavailable parameter accepted");
+    } catch (const std::invalid_argument& e) {
+      return Catch::Matchers::Message(e.what());
+    }
+  };
+  CHECK_THROWS_MATCHES(calc.getPDFDerivatives(vars), std::invalid_argument,
+                       message({"x", 0}));
+  calc.eval(mixedSites());
+  CHECK_THROWS_MATCHES(calc.getPDFDerivatives(vars), std::invalid_argument,
+                       message({"bad"}));
+}
+
 }  // namespace derivtests
 
 #endif

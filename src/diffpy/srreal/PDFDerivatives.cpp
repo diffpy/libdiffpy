@@ -13,7 +13,6 @@
 #include <limits>
 #include <numbers>
 #include <set>
-#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -92,32 +91,45 @@ bool positiveDisplacement(const StructureAdapter& s, int site) {
 template <class Calculator>
 struct PDFDerivatives {
   static constexpr bool debye = is_same_v<Calculator, DebyePDFCalculator>;
+  using Term = kernels::PDFDerivativeTerm;
   using Column = kernels::PDFDerivativeColumn;
   const Calculator& calc;
   conditional_t<debye, kernels::DebyePairSumArgs, kernels::PDFPairSumArgs>
     args{};
 
   struct EnvelopeColumn {
-    size_t row;
     const PDFEnvelope* envelope;
     EnvelopeDerivative derivative;
+    QuantityType pdf;
+  };
+  struct EnvelopeTerm {
+    size_t row, column;
+    double rate;
   };
   set<string> envelopeTypes{};
   vector<EnvelopeColumn> envelopeColumns{};
+  vector<EnvelopeTerm> envelopeTerms{};
+  const StructureAdapter* structure = nullptr;
+  bool symmetry = false;
+  int sites = 0;
+  const Lattice* cell = nullptr;
+  double slope = 0;
   vector<Column> pairColumns{};
   bool needOccupancySlopes = false;
   // Map the compact pair sum back to the requested row order.
   vector<size_t> pairRows{};
 
-  void configure(span<const PDFParameter>);
+  void configure(const PDFParameter&, double rate, size_t row);
   void sumPairs(vector<QuantityType>&);
   void addOccupancyNormalization(const Column&, QuantityType&) const;
-  QuantityType envelopeFactors(const QuantityType&,
-                               vector<QuantityType>&) const;
-  vector<QuantityType> get(const vector<PDFParameter>&);
+  QuantityType envelopeFactors(const QuantityType&);
+  void finishPairs(vector<QuantityType>&, const QuantityType&,
+                   const QuantityType&) const;
+  template <class Request>
+  vector<QuantityType> get(const vector<Request>&);
 
   bool has(const PDFParameter& p) noexcept try {
-    configure({&p, 1});
+    configure(p, 1.0, 0);
     return true;
   } catch (...) {
     return false;
@@ -125,12 +137,11 @@ struct PDFDerivatives {
 };
 
 template <class Calculator>
-void PDFDerivatives<Calculator>::configure(
-  span<const PDFParameter> parameters) {
-  size_t i = 0;
+void PDFDerivatives<Calculator>::configure(const PDFParameter& p, double rate,
+                                           size_t i) {
+  const auto& [name, site] = p;
   auto fail = [&](const char* reason) {
-    throw invalid_argument("PDF derivative '" + parameters[i].name +
-                           "': " + reason);
+    throw invalid_argument("PDF derivative '" + name + "': " + reason);
   };
   auto linearBaseline = [&]() -> const LinearBaseline* {
     if constexpr (!debye) {
@@ -143,118 +154,116 @@ void PDFDerivatives<Calculator>::configure(
     }
     return nullptr;
   };
-  const StructureAdapter* structure = nullptr;
-  bool symmetry = false;
-  int sites = 0;
-  const Lattice* cell = nullptr;
-  double slope = 0;
-  for (; i < parameters.size(); ++i) {
-    const auto& [name, site] = parameters[i];
-    if (auto e = ranges::find(envelopes, name, &EnvelopeParameter::name);
-        e != end(envelopes)) {
-      if (site != -1) fail("envelope parameters take no site index");
-      if (envelopeColumns.empty()) envelopeTypes = calc.usedEnvelopeTypes();
-      if (!envelopeTypes.contains(e->type)) fail("no such envelope in use");
-      const auto& env = *calc.getEnvelopeByType(e->type);
-      if (typeid(env) != e->builtin) fail("unsupported custom envelope");
-      envelopeColumns.push_back({i, &env, e->derivative});
-      continue;
-    }
+  if (auto e = ranges::find(envelopes, name, &EnvelopeParameter::name);
+      e != end(envelopes)) {
+    if (site != -1) fail("envelope parameters take no site index");
+    if (envelopeColumns.empty()) envelopeTypes = calc.usedEnvelopeTypes();
+    if (!envelopeTypes.contains(e->type)) fail("no such envelope in use");
+    const auto& env = *calc.getEnvelopeByType(e->type);
+    if (typeid(env) != e->builtin) fail("unsupported custom envelope");
+    const auto it =
+      ranges::find(envelopeColumns, &env, &EnvelopeColumn::envelope);
+    const size_t column = it - envelopeColumns.begin();
+    if (it == envelopeColumns.end())
+      envelopeColumns.push_back({&env, e->derivative, {}});
+    envelopeTerms.push_back({i, column, rate});
+    return;
+  }
 
-    // Report pair prerequisites at the first parameter that needs them.
-    if (!structure) {
-      if (typeid(calc) != typeid(Calculator))
-        fail(debye ? "derived DebyePDFCalculator" : "derived PDFCalculator");
-      if (calc.mevaluator->isParallel())
-        fail("partitioned parallel evaluation");
-      structure = calc.getStructure().get();
-      if (!structure) fail("call eval() first");
-      const char* reason;
-      if constexpr (debye)
-        reason = calc.configureDebyePairSum(args);
-      else
-        reason = calc.configurePDFPairSum(args);
-      if (reason) fail(reason);
-      const auto& state = calc.mallpairs.pairsum;
-      if (!calc.mevaluator->isValueCurrent(calc.ticker()) || !state ||
-          !state->evaluated)
-        fail("call eval() with the current configuration first");
-      if (!kernels::PairTable::matches(*state->evaluated, *structure))
-        fail("call eval() after modifying the structure");
-      symmetry = kernels::PairTable::usesSymmetry(*structure);
-      sites = calc.countSites();
-      pairColumns.reserve(parameters.size());
-      pairRows.reserve(parameters.size());
-    }
+  // Report pair prerequisites at the first parameter that needs them.
+  if (!structure) {
+    if (typeid(calc) != typeid(Calculator))
+      fail(debye ? "derived DebyePDFCalculator" : "derived PDFCalculator");
+    if (calc.mevaluator->isParallel()) fail("partitioned parallel evaluation");
+    structure = calc.getStructure().get();
+    if (!structure) fail("call eval() first");
+    const char* reason;
+    if constexpr (debye)
+      reason = calc.configureDebyePairSum(args);
+    else
+      reason = calc.configurePDFPairSum(args);
+    if (reason) fail(reason);
+    const auto& state = calc.mallpairs.pairsum;
+    if (!calc.mevaluator->isValueCurrent(calc.ticker()) || !state ||
+        !state->evaluated)
+      fail("call eval() with the current configuration first");
+    if (!kernels::PairTable::matches(*state->evaluated, *structure))
+      fail("call eval() after modifying the structure");
+    symmetry = kernels::PairTable::usesSymmetry(*structure);
+    sites = calc.countSites();
+  }
+  if (pairRows.empty() || pairRows.back() != i) {
     pairRows.push_back(i);
-    auto& c = pairColumns.emplace_back();
-    if (auto it = ranges::find(lattice, name); it != end(lattice)) {
-      if (site != -1) fail("lattice parameters take no site index");
-      if (!cell) {
-        cell = kernels::PairTable::sourceLattice(*structure);
-        if (!cell) fail("structure has no lattice");
-        if (symmetry) {
-          for (int j = 0; j < sites; ++j)
-            if (structure->siteAnisotropy(j))
-              fail(
-                "lattice derivatives with symmetry expansion require "
-                "isotropic sites");
-        }
-        if (const auto* baseline = linearBaseline())
-          slope = baseline->getSlope();
+    pairColumns.emplace_back();
+  }
+  auto& column = pairColumns.back();
+  if (auto it = ranges::find(lattice, name); it != end(lattice)) {
+    if (site != -1) fail("lattice parameters take no site index");
+    if (!cell) {
+      cell = kernels::PairTable::sourceLattice(*structure);
+      if (!cell) fail("structure has no lattice");
+      if (symmetry) {
+        for (int j = 0; j < sites; ++j)
+          if (structure->siteAnisotropy(j))
+            fail(
+              "lattice derivatives with symmetry expansion require "
+              "isotropic sites");
       }
-      c.kind = Column::Lattice;
-      c.component = int(it - lattice);
-      c.lattice = kernels::latticeTangent(
-        *cell, static_cast<kernels::LatticeParameter>(c.component));
-      if constexpr (!debye) {
-        // The partial number density varies inversely with cell volume.
-        const auto& M = c.lattice;
-        c.slope = -slope * (M(0, 0) + M(1, 1) + M(2, 2));
-      }
-    } else if (auto w = ranges::find(widths, name, &Width::first);
-               w != end(widths)) {
-      if (site != -1) fail("width parameters take no site index");
-      c.kind = Column::Width;
-      c.width = w->second;
-      using Model = kernels::PairWidthArgs;
-      if (args.w.kind !=
-          (c.width == &G::dwidth ? Model::Constant : Model::Jeong))
-        fail("not an attribute of the current peak width model");
-    } else {
-      if (name == "occupancy")
-        c.kind = Column::Occupancy;
-      else if (name == "uiso")
-        c.kind = Column::Uiso;
-      else if (auto axis = ranges::find(positions, name);
-               axis != end(positions)) {
-        c.kind = Column::Position;
-        c.component = int(axis - positions);
-      } else if (auto u = ranges::find(tensors, name); u != end(tensors)) {
-        c.kind = Column::Uij;
-        c.component = int(u - tensors);
-      } else
-        fail("unknown PDF parameter");
-      if (site < 0 || site >= sites) fail("site index out of range");
-      c.site = site;
-      if (c.kind == Column::Occupancy) {
-        const double total = calc.mstructure_cache.totaloccupancy;
-        if (!(debye ? mathutils::eps_gt(total, 0.0) : total > 0.0))
-          fail("total occupancy is not positive");
-        if constexpr (!debye) {
-          if (calc.sfAverage() == 0.0)
-            fail("average scattering factor is zero");
-          needOccupancySlopes = linearBaseline() != nullptr;
-        }
-        continue;
-      }
-      if (symmetry && c.kind != Column::Uiso)
-        fail("site components require positions without symmetry expansion");
-      if (c.kind != Column::Position &&
-          args.w.kind != kernels::PairWidthArgs::Constant &&
-          !positiveDisplacement(*structure, site))
-        fail("site displacement is not positive");
+      if (const auto* baseline = linearBaseline()) slope = baseline->getSlope();
     }
+    const auto M = kernels::latticeTangent(
+      *cell, static_cast<kernels::LatticeParameter>(it - lattice));
+    if (column.lattice)
+      *column.lattice += rate * M;
+    else
+      column.lattice = rate * M;
+    if constexpr (!debye) {
+      // The partial number density varies inversely with cell volume.
+      column.slope += rate * (-slope * (M(0, 0) + M(1, 1) + M(2, 2)));
+    }
+    return;
+  }
+  if (auto w = ranges::find(widths, name, &Width::first); w != end(widths)) {
+    if (site != -1) fail("width parameters take no site index");
+    column.widths.emplace_back(w->second, rate);
+    using Model = kernels::PairWidthArgs;
+    if (args.w.kind !=
+        (w->second == &G::dwidth ? Model::Constant : Model::Jeong))
+      fail("not an attribute of the current peak width model");
+  } else {
+    auto& c = column.terms.emplace_back();
+    c.rate = rate;
+    if (name == "occupancy")
+      c.kind = Term::Occupancy;
+    else if (name == "uiso")
+      c.kind = Term::Uiso;
+    else if (auto axis = ranges::find(positions, name);
+             axis != end(positions)) {
+      c.kind = Term::Position;
+      c.component = int(axis - positions);
+    } else if (auto u = ranges::find(tensors, name); u != end(tensors)) {
+      c.kind = Term::Uij;
+      c.component = int(u - tensors);
+    } else
+      fail("unknown PDF parameter");
+    if (site < 0 || site >= sites) fail("site index out of range");
+    c.site = site;
+    if (c.kind == Term::Occupancy) {
+      const double total = calc.mstructure_cache.totaloccupancy;
+      if (!(debye ? mathutils::eps_gt(total, 0.0) : total > 0.0))
+        fail("total occupancy is not positive");
+      if constexpr (!debye) {
+        if (calc.sfAverage() == 0.0) fail("average scattering factor is zero");
+        needOccupancySlopes = linearBaseline() != nullptr;
+      }
+      return;
+    }
+    if (symmetry && c.kind != Term::Uiso)
+      fail("site components require positions without symmetry expansion");
+    if (c.kind != Term::Position &&
+        args.w.kind != kernels::PairWidthArgs::Constant &&
+        !positiveDisplacement(*structure, site))
+      fail("site displacement is not positive");
   }
 }
 
@@ -276,13 +285,17 @@ void PDFDerivatives<Calculator>::sumPairs(vector<QuantityType>& rv) {
   for (size_t i = 0; i < pairColumns.size(); ++i) {
     auto& row = rv[pairRows[i]];
     row.resize(npts);
-    auto& c = pairColumns[i];
-    c.row = row.data();
+    auto& column = pairColumns[i];
+    column.row = row.data();
+    // Keep all terms of each site together for the pair sum.
+    auto& terms = column.terms;
+    if (terms.size() > 1) ranges::stable_sort(terms, {}, &Term::site);
     if constexpr (!debye) {
-      if (c.kind == Column::Occupancy) {
+      for (auto& c : terms) {
+        if (c.kind != Term::Occupancy) continue;
         c.sf = calc.getScatteringFactorTable()->lookup(
           structure.siteAtomType(c.site));
-        if (needOccupancySlopes) c.slope = slopes[c.site];
+        if (needOccupancySlopes) column.slope += c.rate * slopes[c.site];
       }
     }
   }
@@ -304,29 +317,34 @@ void PDFDerivatives<Calculator>::sumPairs(vector<QuantityType>& rv) {
 // Add V d(log N) to dV before the usual normalization N = 1 / (T <f>^2).
 template <class Calculator>
 void PDFDerivatives<Calculator>::addOccupancyNormalization(
-  const Column& c, QuantityType& row) const {
+  const Column& column, QuantityType& row) const {
   const auto& value = calc.value();
   const double total = calc.mstructure_cache.totaloccupancy;
-  const double ratio = args.g.multiplicity[c.site] / total;
-  if constexpr (debye) {
-    const auto curve = args.curve[args.typeofsite[c.site]];
-    const auto* sf = args.sf + size_t(curve) * args.nq;
-    for (int k = args.kqlo; k < args.kqhi; ++k) {
-      const double avg = calc.mstructure_cache.sfaverageatkq[k];
-      if (avg * total == 0.0)
-        row[k] = 0.0;
-      else
-        row[k] += value[k] * ratio * (1 - 2 * sf[k] / avg);
+  double scale = 0.0;
+  for (const auto& c : column.terms) {
+    if (c.kind != Term::Occupancy) continue;
+    const double ratio = c.rate * (args.g.multiplicity[c.site] / total);
+    if constexpr (debye) {
+      const auto curve = args.curve[args.typeofsite[c.site]];
+      const auto* sf = args.sf + size_t(curve) * args.nq;
+      for (int k = args.kqlo; k < args.kqhi; ++k) {
+        const double avg = calc.mstructure_cache.sfaverageatkq[k];
+        if (avg * total == 0.0)
+          row[k] = 0.0;
+        else
+          row[k] += value[k] * ratio * (1 - 2 * sf[k] / avg);
+      }
+    } else {
+      scale += ratio * (1 - 2 * c.sf / calc.sfAverage());
     }
-  } else {
-    const double scale = ratio * (1 - 2 * c.sf / calc.sfAverage());
-    for (size_t k = 0; k < row.size(); ++k) row[k] += value[k] * scale;
   }
+  if (scale != 0.0)
+    for (size_t k = 0; k < row.size(); ++k) row[k] += value[k] * scale;
 }
 
 template <class Calculator>
 QuantityType PDFDerivatives<Calculator>::envelopeFactors(
-  const QuantityType& grid, vector<QuantityType>& rv) const {
+  const QuantityType& grid) {
   QuantityType factors(grid.size(), 1.0);
   if (envelopeColumns.empty()) return calc.applyEnvelopes(grid, factors);
 
@@ -335,7 +353,7 @@ QuantityType PDFDerivatives<Calculator>::envelopeFactors(
     pdf = calc.getPDFAtQmin(calc.getQmin(), calc.getF(), grid);
   else
     pdf = calc.pdfBeforeEnvelopes(grid);
-  for (const auto& c : envelopeColumns) rv[c.row] = pdf;
+  for (auto& c : envelopeColumns) c.pdf = pdf;
 
   // Keep applyEnvelopes' multiplication order. Each envelope row substitutes
   // its derivative for one factor, even when that factor is zero.
@@ -344,45 +362,26 @@ QuantityType PDFDerivatives<Calculator>::envelopeFactors(
     for (size_t j = 0; j < grid.size(); ++j) {
       const double value = env(grid[j]);
       factors[j] *= value;
-      for (const auto& c : envelopeColumns)
-        rv[c.row][j] *=
+      for (auto& c : envelopeColumns)
+        c.pdf[j] *=
           c.envelope == &env ? c.derivative(env, grid[j], value) : value;
     }
   }
   if constexpr (!debye)
-    for (const auto& c : envelopeColumns) calc.cutRipplePoints(rv[c.row]);
+    for (auto& c : envelopeColumns) calc.cutRipplePoints(c.pdf);
   return factors;
 }
 
 template <class Calculator>
-vector<QuantityType> PDFDerivatives<Calculator>::get(
-  const vector<PDFParameter>& parameters) {
-  if (parameters.empty()) return {};
-  if (parameters.size() > size_t(numeric_limits<int>::max()))
-    throw length_error("Too many PDF derivatives.");
-  configure(parameters);
-  vector<QuantityType> rv(parameters.size());
-  const bool pairs = !pairColumns.empty() && !calc.value().empty();
-  if (pairs)
-    sumPairs(rv);
-  else if (envelopeColumns.empty())
-    return rv;
-
-  // Evaluate user envelopes once, on the calling thread.
-  QuantityType grid;
-  if constexpr (debye)
-    grid = calc.getRgrid();
-  else
-    grid = calc.getExtendedRgrid();
-  const auto factors = envelopeFactors(grid, rv);
-  if (!pairs) return rv;
+void PDFDerivatives<Calculator>::finishPairs(
+  vector<QuantityType>& rv, const QuantityType& grid,
+  const QuantityType& factors) const {
   const int workers = min(int(pairColumns.size()),
                           kernels::workerCount(kernels::pairCount(args.g)));
   kernels::runWorkers(workers, [&](int worker) {
     for (size_t i = worker; i < pairColumns.size(); i += workers) {
       auto& row = rv[pairRows[i]];
-      if (pairColumns[i].kind == Column::Occupancy)
-        addOccupancyNormalization(pairColumns[i], row);
+      addOccupancyNormalization(pairColumns[i], row);
       QuantityType pdf;
       if constexpr (debye) {
         calc.scaleF(row);
@@ -399,6 +398,55 @@ vector<QuantityType> PDFDerivatives<Calculator>::get(
       row = std::move(pdf);
     }
   });
+}
+
+template <class Calculator>
+template <class Request>
+vector<QuantityType> PDFDerivatives<Calculator>::get(
+  const vector<Request>& requests) {
+  if (requests.empty()) return {};
+  if (requests.size() > size_t(numeric_limits<int>::max()))
+    throw length_error("Too many PDF derivatives.");
+  pairColumns.reserve(requests.size());
+  pairRows.reserve(requests.size());
+  vector<QuantityType> rv(requests.size());
+  size_t npts = 0;
+  for (size_t i = 0; i < requests.size(); ++i) {
+    if constexpr (is_same_v<Request, PDFParameter>) {
+      configure(requests[i], 1.0, i);
+    } else {
+      if (requests[i].empty()) {
+        if (!npts) npts = calc.getRgrid().size();
+        rv[i].resize(npts);
+      }
+      for (const auto& [p, rate] : requests[i]) configure(p, rate, i);
+    }
+  }
+  const bool pairs = !pairColumns.empty() && !calc.value().empty();
+  if (pairs)
+    sumPairs(rv);
+  else if (envelopeColumns.empty())
+    return rv;
+
+  // Evaluate user envelopes once, on the calling thread.
+  QuantityType grid;
+  if constexpr (debye)
+    grid = calc.getRgrid();
+  else
+    grid = calc.getExtendedRgrid();
+  const auto factors = envelopeFactors(grid);
+  if (pairs) finishPairs(rv, grid, factors);
+  for (const auto& [i, column, rate] : envelopeTerms) {
+    auto& row = rv[i];
+    const auto& pdf = envelopeColumns[column].pdf;
+    if (row.empty()) {
+      row = pdf;
+      if (rate != 1.0)
+        for (double& x : row) x *= rate;
+    } else {
+      for (size_t j = 0; j < row.size(); ++j) row[j] += rate * pdf[j];
+    }
+  }
   return rv;
 }
 
@@ -411,6 +459,11 @@ vector<QuantityType> PDFCalculator::getPDFDerivatives(
   return PDFDerivatives{*this}.get(parameters);
 }
 
+vector<QuantityType> PDFCalculator::getPDFDerivatives(
+  const vector<PDFVariable>& variables) {
+  return PDFDerivatives{*this}.get(variables);
+}
+
 bool DebyePDFCalculator::hasPDFDerivative(
   const PDFParameter& p) const noexcept {
   return PDFDerivatives{*this}.has(p);
@@ -419,6 +472,11 @@ bool DebyePDFCalculator::hasPDFDerivative(
 vector<QuantityType> DebyePDFCalculator::getPDFDerivatives(
   const vector<PDFParameter>& parameters) {
   return PDFDerivatives{*this}.get(parameters);
+}
+
+vector<QuantityType> DebyePDFCalculator::getPDFDerivatives(
+  const vector<PDFVariable>& variables) {
+  return PDFDerivatives{*this}.get(variables);
 }
 
 }  // namespace srreal

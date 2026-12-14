@@ -481,7 +481,7 @@ TEST_CASE("TestPDFDerivatives::test_stale", "[PDFDerivatives]") {
 
 TEST_CASE("TestPDFDerivatives::test_requests", "[PDFDerivatives]") {
   PDFCalculator calc;
-  CHECK(calc.getPDFDerivatives({}).empty());
+  CHECK(calc.getPDFDerivatives(Parameters{}).empty());
   setupJeong(calc);
   calc.setEvaluatorType(BASIC);
   calc.eval(loadPeriodic("CaTiO3.stru"));
@@ -562,6 +562,23 @@ TEST_CASE("TestPDFDerivatives::test_mixed_envelopes", "[PDFDerivatives]") {
 TEST_CASE("TestPDFDerivatives::test_envelope_availability",
           "[PDFDerivatives]") {
   checkEnvelopeAvailability<PDFCalculator>();
+}
+
+TEST_CASE("TestPDFDerivatives::test_variables", "[PDFDerivatives]") {
+  checkMixedVariables<PDFCalculator>();
+}
+
+TEST_CASE("TestPDFDerivatives::test_variable_fd", "[PDFDerivatives]") {
+  checkVariableFD<PDFCalculator>();
+}
+
+TEST_CASE("TestPDFDerivatives::test_variable_groups", "[PDFDerivatives]") {
+  checkVariableGroups<PDFCalculator>();
+}
+
+TEST_CASE("TestPDFDerivatives::test_variable_availability",
+          "[PDFDerivatives]") {
+  checkVariableAvailability<PDFCalculator>();
 }
 
 TEST_CASE("TestPDFDerivatives::test_empty", "[PDFDerivatives]") {

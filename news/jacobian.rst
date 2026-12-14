@@ -15,4 +15,6 @@
     ``uiso`` and ``u11`` to ``u23``, and ``occupancy``.
 
   ``hasPDFDerivative`` tells whether a parameter is available for the
-  current calculation.
+  current calculation. A ``PDFVariable`` lists the parameters that change
+  together and their rates of change. This lets you request one derivative
+  for a shared variable, such as the edge of a cubic cell.

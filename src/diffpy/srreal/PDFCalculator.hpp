@@ -91,6 +91,12 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   /// derivative is not available.
   std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);
 
+  /// Derivatives with respect to variables shared between parameters, such
+  /// as one uiso for many sites or the edge of a cubic cell. Each parameter
+  /// comes with d(parameter)/d(variable). Each row is the sum of the parameter
+  /// derivatives times these factors, calculated in one pass over the pairs.
+  std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFVariable>&);
+
   /// PDF on an r-range extended for termination ripples
   QuantityType getExtendedPDF() const;
   /// RDF on an r-range extended for termination ripples

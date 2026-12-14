@@ -82,6 +82,9 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
   /// the Q at which debyeprecision ends its sum.
   std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);
 
+  /// Derivatives for shared variables, as in PDFCalculator::getPDFDerivatives.
+  std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFVariable>&);
+
   // Q-range configuration
   void setQmin(double);
   const double& getQmin() const;

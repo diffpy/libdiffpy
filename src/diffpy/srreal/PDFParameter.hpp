@@ -13,6 +13,8 @@
 #define PDFPARAMETER_HPP_INCLUDED
 
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace diffpy {
 namespace srreal {
@@ -23,6 +25,10 @@ struct PDFParameter {
   /// Zero-based site index for a parameter of one site, otherwise -1.
   int site = -1;
 };
+
+/// The parameters that follow one fit variable, each with
+/// d(parameter)/d(variable), for getPDFDerivatives().
+using PDFVariable = std::vector<std::pair<PDFParameter, double>>;
 
 }  // namespace srreal
 }  // namespace diffpy
