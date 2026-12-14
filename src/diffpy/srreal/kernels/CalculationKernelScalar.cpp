@@ -50,7 +50,8 @@ void addGaussianWindow(const Args& a) {
 constexpr GaussianPolyWindow gaussianPolyWindowScalar = addGaussianWindow<true>;
 constexpr GaussianWindow gaussianWindowScalar = addGaussianWindow<false>;
 
-void debyeSumScalar(const DebyeSumArgs& a) {
+template <bool Derivative, class Args>
+void addDebyeSum(const Args& a) {
   for (int kq = a.kqlo; kq < a.kqhi; ++kq) {
     const double q = kq * a.qstep;
     const double dwq = a.dwsigma * q;
@@ -58,9 +59,19 @@ void debyeSumScalar(const DebyeSumArgs& a) {
     const double sinescale = (a.scale / a.dist) * dwscale *
                              (a.sf0[kq] * a.occ0) * (a.sf1[kq] * a.occ1);
     if (fabs(sinescale) <= a.prec) break;
-    a.out[kq] += a.count * sinescale * sin(q * a.dist);
+    const double s = sin(q * a.dist);
+    if constexpr (Derivative) {
+      const double c = cos(q * a.dist);
+      a.out[kq] +=
+        a.count * sinescale * ((a.c0 + a.c2 * q * q) * s + a.c1 * q * c);
+    } else {
+      a.out[kq] += a.count * sinescale * s;
+    }
   }
 }
+
+constexpr DebyeSum debyeSumScalar = addDebyeSum<false>;
+constexpr DebyeDerivative debyeDerivativeScalar = addDebyeSum<true>;
 
 int bondCandidatesScalar(const BondCandidatesArgs& a) {
   int m = 0;
@@ -81,7 +92,8 @@ int bondCandidatesScalar(const BondCandidatesArgs& a) {
 const CalculationKernel& scalarCalculationKernel() {
   static constexpr auto kernel =
     makeCPUKernel<gaussianWindowScalar, gaussianPolyWindowScalar,
-                  debyeSumScalar>("scalar", bondCandidatesScalar);
+                  debyeSumScalar, debyeDerivativeScalar>("scalar",
+                                                         bondCandidatesScalar);
   return kernel;
 }
 

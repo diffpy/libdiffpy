@@ -626,6 +626,27 @@ TEST_CASE("TestCalculationKernel::test_window_lengths", "[CalculationKernel]") {
               kernel.debyeSum(args);
               CHECK(maxRelativeError(actual, reference) <= KERNEL_TOLERANCE);
               CHECK(sameUntouched(actual, reference, fill));
+
+              // Pointwise derivative with the same cutoff as the value.
+              QuantityType derivative(hi + padding, fill);
+              DebyeDerivativeArgs a{args, 0.4, -1.3, 0.17};
+              a.out = derivative.data();
+              kernel.debyeDerivative(a);
+              std::ranges::fill(reference, fill);
+              for (int k = lo; k < hi; ++k) {
+                const double q = k * a.qstep;
+                const double x = q * a.dist, dwq = a.dwsigma * q;
+                const double t = (scale / a.dist) * std::exp(-0.5 * dwq * dwq) *
+                                 (a.sf0[k] * a.occ0) * (a.sf1[k] * a.occ1);
+                if (std::abs(t) <= prec) break;
+                reference[k] += count * t *
+                                ((a.c0 + a.c2 * q * q) * std::sin(x) +
+                                 a.c1 * q * std::cos(x));
+              }
+              CHECK(maxRelativeError(derivative, reference) <=
+                    KERNEL_TOLERANCE);
+              CHECK(sameUntouched(derivative, reference, fill));
+              CHECK(sameUntouched(derivative, actual, fill));
             }
           }
         }

@@ -61,7 +61,8 @@ struct GaussianPolyWindowArgs : GaussianWindowArgs {
 ///
 /// For kq = kqlo, kqlo + 1, ... while kq < kqhi:
 ///     q = kq * qstep
-///     t = scale * exp(-0.5 * (dwsigma * q)^2) * sf0[kq] * sf1[kq] / dist
+///     t = (scale / dist) * exp(-0.5 * (dwsigma * q)^2)
+///         * (sf0[kq] * occ0) * (sf1[kq] * occ1)
 ///     stop at the first kq where |t| <= prec
 ///     out[kq] += count * t * sin(q * dist)
 /// The sum stops where it does for one pair, so that count pairs add
@@ -79,6 +80,12 @@ struct DebyeSumArgs {
   const double* sf1;
   double count = 1.0;
   double occ0 = 1.0, occ1 = 1.0;
+};
+
+/// With q, t and the cutoff as in DebyeSumArgs, add the derivative
+///     count * t * ((c0 + c2*q*q) * sin(q*dist) + c1*q * cos(q*dist)).
+struct DebyeDerivativeArgs : DebyeSumArgs {
+  double c0, c1, c2;
 };
 
 /// Select candidate bonds from n points by their squared distance.
@@ -210,6 +217,7 @@ struct DebyePairSumArgs : PairSumArgs {
 using GaussianWindow = void (*)(const GaussianWindowArgs&);
 using GaussianPolyWindow = void (*)(const GaussianPolyWindowArgs&);
 using DebyeSum = void (*)(const DebyeSumArgs&);
+using DebyeDerivative = void (*)(const DebyeDerivativeArgs&);
 
 struct CalculationKernel {
   /// Name for setCalculationKernel, a string literal.
@@ -217,6 +225,7 @@ struct CalculationKernel {
   GaussianWindow gaussianWindow;
   GaussianPolyWindow gaussianPolyWindow;
   DebyeSum debyeSum;
+  DebyeDerivative debyeDerivative;
   int (*bondCandidates)(const BondCandidatesArgs&);
   // Sums over all pairs of a structure.
   // The output is updated only after the sum succeeds.
@@ -246,13 +255,15 @@ const CalculationKernel& avx512CalculationKernel();
 const CalculationKernel& neonCalculationKernel();
 
 /// Bind both the per-pair and batch entry points to the same instruction set.
-template <GaussianWindow Gaussian, GaussianPolyWindow Poly, DebyeSum Debye>
+template <GaussianWindow Gaussian, GaussianPolyWindow Poly, DebyeSum Debye,
+          DebyeDerivative Derivative>
 constexpr CalculationKernel makeCPUKernel(
   const char* name, int (*candidates)(const BondCandidatesArgs&)) {
   return {name,
           Gaussian,
           Poly,
           Debye,
+          Derivative,
           candidates,
           [](const PDFPairSumArgs& a) { return cpuPDFPairSum(a, Gaussian); },
           [](const DebyePairSumArgs& a) { return cpuDebyePairSum(a, Debye); },

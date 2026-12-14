@@ -213,7 +213,8 @@ struct SIMDKernel {
   static constexpr GaussianPolyWindow gaussianPolyWindow =
     addGaussianWindow<true>;
 
-  static void debyeSum(const DebyeSumArgs& a) {
+  template <bool Derivative, class Args>
+  static void addDebyeSum(const Args& a) {
     // Debye-Waller factor exp(-alpha kq^2) and its ratio over W steps.
     const double dwstep = a.dwsigma * a.qstep;
     const double alpha = 0.5 * dwstep * dwstep;
@@ -233,11 +234,24 @@ struct SIMDKernel {
     const B vcount(a.count);
     const B neghalf(-0.5);
     const B lanes = laneIndex();
+    B c0, c1, c2, qstep;
+    if constexpr (Derivative) {
+      c0 = B(a.c0);
+      c1 = B(a.c1);
+      c2 = B(a.c2);
+      qstep = B(W * a.qstep);
+    }
+    auto term = [&](B q, B s, B c) {
+      if constexpr (Derivative)
+        return xsimd::fma(xsimd::fma(c2 * q, q, c0), s, c1 * q * c);
+      else
+        return s;
+    };
     for (int kq = a.kqlo; kq < a.kqhi;) {
       const int kqend = blockEnd(kq, a.kqhi);
       const int kqvec = wholeEnd(kq, kqend);
       const B k = B(double(kq)) + lanes;
-      const B q = k * vqstep;
+      B q = k * vqstep;
       const B dwq = vdwsigma * q;
       // g includes the sine scale.
       B g = vsinescale * xsimd::exp(neghalf * dwq * dwq);
@@ -254,10 +268,11 @@ struct SIMDKernel {
         const BB small = xsimd::abs(t) <= vprec;
         if (xsimd::any(small)) {
           // Keep the lanes before the first small term.
-          addProduct(a.out + kq, truncated(t, small), s);
+          addProduct(a.out + kq, truncated(t, small), term(q, s, c));
           return;
         }
-        addProduct(a.out + kq, t, s);
+        addProduct(a.out + kq, t, term(q, s, c));
+        if constexpr (Derivative) q += qstep;
         g *= ratio;
         ratio *= ratiostep;
         const B snext = xsimd::fma(s, cosw, c * sinw);
@@ -271,11 +286,14 @@ struct SIMDKernel {
               (loadPartial(a.sf1 + kq, n) * B(a.occ1));
         const BB small = xsimd::abs(t) <= vprec;
         if (xsimd::any(small)) t = truncated(t, small);
-        addProductPartial(a.out + kq, t, s, n);
+        addProductPartial(a.out + kq, t, term(q, s, c), n);
         return;
       }
     }
   }
+
+  static constexpr DebyeSum debyeSum = addDebyeSum<false>;
+  static constexpr DebyeDerivative debyeDerivative = addDebyeSum<true>;
 
   static int bondCandidates(const BondCandidatesArgs& a) {
     const B vox(a.ox);
@@ -316,8 +334,8 @@ struct SIMDKernel {
 template <class Arch>
 constexpr CalculationKernel makeSIMDKernel(const char* name) {
   using K = SIMDKernel<Arch>;
-  return makeCPUKernel<K::gaussianWindow, K::gaussianPolyWindow, K::debyeSum>(
-    name, K::bondCandidates);
+  return makeCPUKernel<K::gaussianWindow, K::gaussianPolyWindow, K::debyeSum,
+                       K::debyeDerivative>(name, K::bondCandidates);
 }
 
 }  // namespace
