@@ -414,27 +414,49 @@ TEST_CASE("TestCalculationKernel::test_gaussian_poly_kernels",
   const auto& scalar = activeCalculationKernel();
   const double fill = 0.25;
   for (const auto& name : availableCalculationKernels()) {
+    INFO("kernel " << name);
     setCalculationKernel(name);
     const auto& kernel = activeCalculationKernel();
+    auto check = [&](int lo, int hi, double d, double w, bool cropped) {
+      INFO("window [" << lo << ", " << hi << "), dist " << d << ", fwhm " << w
+                      << ", cropped " << cropped);
+      QuantityType expected(hi + 11, 0.0);
+      QuantityType actual(expected.size(), fill);
+      const GaussianWindowArgs peak{
+        expected.data(), lo, hi, 100, 0.01, d, w, -1.5, 2.0, cropped, 1.5};
+      GaussianPolyWindowArgs a{peak, 0.4, -1.3, 2.5};
+      if (w > 0.0) scalar.gaussianPolyWindow(a);
+      // Check accumulation even when the active kernel is scalar.
+      for (double& y : expected) y += fill;
+      a.out = actual.data();
+      kernel.gaussianPolyWindow(a);
+      CHECK(maxRelativeError(actual, expected) <= KERNEL_TOLERANCE);
+      CHECK(sameUntouched(actual, expected, fill));
+    };
     for (bool cropped : {false, true}) {
-      for (double w : {-0.5, 0.0, 0.12, 0.68}) {
-        INFO("kernel " << name << ", cropped " << cropped << ", fwhm " << w);
-        QuantityType expected(533, 0.0);
-        QuantityType actual(expected.size(), fill);
-        GaussianPolyWindowArgs a{{expected.data(), 3, 528, 100, 0.01, 3.657, w,
-                                  -1.5, 2.0, cropped, 1.5},
-                                 0.4,
-                                 -1.3,
-                                 2.5};
-        if (w > 0.0) scalar.gaussianPolyWindow(a);
-        // Check accumulation even when the active kernel is scalar.
-        for (double& y : expected) y += fill;
-        a.out = actual.data();
-        kernel.gaussianPolyWindow(a);
-        CHECK(maxRelativeError(actual, expected) <= KERNEL_TOLERANCE);
-        CHECK(sameUntouched(actual, expected, fill));
+      for (double w : {-0.5, 0.0, 0.12, 0.68}) check(3, 528, 3.657, w, cropped);
+      // Every last-vector length, including across the longest reseed block.
+      for (int n = 0; n <= 641; ++n) {
+        const int lo = n % 5;
+        check(lo, lo + n, (100 + lo + n * 0.5 + 0.37) * 0.01,
+              std::max(8, n) * 0.01 / 4, cropped);
       }
+      // Reseeding too far from the peak must fall back to the scalar window.
+      check(0, 2000, 11.0, 0.05, cropped);
+      check(0, 1010, 11.0, 0.05, cropped);
+      check(990, 2000, 11.0, 0.05, cropped);
+      check(1500, 2000, 11.0, 0.05, cropped);
     }
+    QuantityType out(24, fill);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    kernel.gaussianPolyWindow(
+      {{out.data(), 1, 23, 0, 0.01, 0.1, nan, 1.0, 1.0, false, 1.5},
+       1.0,
+       1.0,
+       1.0});
+    CHECK(out.front() == fill);
+    CHECK(out.back() == fill);
+    for (int i = 1; i < 23; ++i) CHECK(std::isnan(out[i]));
   }
 }
 

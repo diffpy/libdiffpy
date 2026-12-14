@@ -23,15 +23,23 @@ namespace diffpy {
 namespace srreal {
 namespace kernels {
 
-namespace {
-
-constexpr long long PAIRS_PER_WORKER = 8192;
-
 int workerCount(long long pairs) {
+  constexpr long long PAIRS_PER_WORKER = 8192;
   if (pairs < 2 * PAIRS_PER_WORKER) return 1;
   const long long hardware = std::max(1u, std::thread::hardware_concurrency());
   return int(std::min(pairs / PAIRS_PER_WORKER, hardware));
 }
+
+// Futures from std::async also wait on destruction when a worker throws.
+void runWorkers(int nworkers, const std::function<void(int)>& run) {
+  std::vector<std::future<void>> pending;
+  for (int i = 1; i < nworkers; ++i)
+    pending.push_back(std::async(std::launch::async, std::cref(run), i));
+  run(0);
+  for (auto& task : pending) task.get();
+}
+
+namespace {
 
 struct Worker {
   PairGroups groups;
@@ -82,12 +90,7 @@ PairSumStats sumPairs(const PairSumArgs& a, int npts,
     }
     w.stats = stats;
   };
-  std::vector<std::future<void>> pending;
-  for (int i = 1; i < nworkers; ++i) {
-    pending.push_back(std::async(std::launch::async, run, i));
-  }
-  run(0);
-  for (auto& task : pending) task.get();
+  runWorkers(nworkers, run);
 
   PairSumStats stats;
   for (const Worker& w : workers) {

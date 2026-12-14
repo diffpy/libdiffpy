@@ -10,7 +10,11 @@
  *****************************************************************************/
 
 #include <algorithm>
+#include <atomic>
 #include <numbers>
+#include <numeric>
+#include <utility>
+#include <vector>
 
 #include <diffpy/srreal/PairQuantity.hpp>
 #include <diffpy/srreal/kernels/PairDerivatives.hpp>
@@ -93,9 +97,69 @@ void addPeak(const PDFPairSumArgs& a, GaussianPolyWindow window, double* out,
   window({peak, -sd / g.dist - sw / g.width, 2 * b * sd, 2 * b * sw / g.width});
 }
 
+}  // namespace
+
+// Stable counting sort by the second site. A pair with its own image
+// already gets both contributions when visited from its first end.
+void PDFDerivativeIndex::update(const PairGeometryArgs& g) {
+  const size_t n = g.cntsites;
+  // The index lives with its table. Every new pair list has a new version.
+  if (version == g.pairversion) return;
+  version = -1;
+  first.assign(n + 1, 0);
+  second.assign(n + 1, 0);
+  for (long long k = 0; k < g.cntpairs; ++k) {
+    const int i = g.pairsite0[k], j = g.possite[g.pairpos[k]];
+    ++first[i + 1];
+    if (i != j) ++second[j + 1];
+  }
+  std::partial_sum(first.begin(), first.end(), first.begin());
+  std::partial_sum(second.begin(), second.end(), second.begin());
+  reverse.resize(second.back());
+  auto next = second;
+  for (long long k = 0; k < g.cntpairs; ++k) {
+    const int j = g.possite[g.pairpos[k]];
+    if (j != g.pairsite0[k]) reverse[next[j]++] = k;
+  }
+  version = g.pairversion;
+}
+
+namespace {
+
+// Visit a site's pairs in list order regardless of the number of workers.
+template <class Visit>
+void visitSite(const PairGeometryArgs& g, const PDFDerivativeIndex& idx,
+               int site, const Visit& visit) {
+  if (g.translations) {
+    for (size_t k = idx.first[site]; k < idx.first[site + 1]; ++k)
+      visit(k, ClusterPair{});
+    for (size_t k = idx.second[site]; k < idx.second[site + 1]; ++k)
+      visit(idx.reverse[k], ClusterPair{});
+  } else {
+    // For the implicit triangle only the two sites matter.
+    for (int j = 0; j < site; ++j) visit(0, ClusterPair{site, j});
+    for (int i = site + 1; i < g.cntsites; ++i) visit(0, ClusterPair{i, site});
+  }
+}
+
+/// Distinct columns for a single site or for the global parameters.
 struct Columns {
-  std::span<const PDFDerivativeColumn> items;
+  std::vector<const PDFDerivativeColumn*> items;
   bool moving = false, tensors = false;
+
+  // Return the existing row for duplicate requests. Only distinct globals
+  // need worker buffers.
+  double* add(const PDFDerivativeColumn& c) {
+    for (auto* item : items)
+      if (item->kind == c.kind && item->component == c.component &&
+          item->width == c.width)
+        return item->row;
+    items.push_back(&c);
+    tensors |= c.kind == PDFDerivativeColumn::Uij;
+    moving |= c.kind == PDFDerivativeColumn::Position ||
+              c.kind == PDFDerivativeColumn::Lattice;
+    return nullptr;
+  }
 };
 
 void groupPair(const PDFPairSumArgs& a, const Columns& columns, long long k,
@@ -113,9 +177,7 @@ void groupPair(const PDFPairSumArgs& a, const Columns& columns, long long k,
   }
   const double s = a.sfsite[p.site0] * a.sfsite[p.site1] * p.weight;
   for (size_t j = 0; j < columns.items.size(); ++j) {
-    const int site = columns.items[j].site;
-    if (site >= 0 && site != p.site0 && site != p.site1) continue;
-    const auto [dd, dw] = pairTangents(columns.items[j], a.g, p, w, grad);
+    const auto [dd, dw] = pairTangents(*columns.items[j], a.g, p, w, grad);
     if (dd != 0.0 || dw != 0.0)
       groups.add(p.dist, w.width, j, {s * dd, s * dw});
   }
@@ -124,28 +186,79 @@ void groupPair(const PDFPairSumArgs& a, const Columns& columns, long long k,
 }  // namespace
 
 void pdfDerivativeSum(const PDFPairSumArgs& a,
-                      std::span<const PDFDerivativeColumn> columns) {
+                      std::span<const PDFDerivativeColumn> columns,
+                      PDFDerivativeIndex& index) {
   const long long count = pairCount(a.g);
   if (!count) return;
   const auto window = pairSumKernel(true).gaussianPolyWindow;
-  Columns all{columns};
+  Columns global;
+  std::vector<Columns> sites;
+  std::vector<std::pair<double*, double*>> repeats;
   for (const auto& c : columns) {
-    all.tensors |= c.kind == PDFDerivativeColumn::Uij;
-    all.moving |= c.kind == PDFDerivativeColumn::Position ||
-                  c.kind == PDFDerivativeColumn::Lattice;
+    if (c.site >= 0 && sites.empty()) sites.resize(a.g.cntsites);
+    auto& list = c.site < 0 ? global : sites[c.site];
+    if (double* row = list.add(c)) repeats.emplace_back(c.row, row);
   }
-  DerivativeGroups groups;
-  for (long long begin = 0; begin < count; begin += GROUP_BATCH) {
-    groups.clear();
-    const auto end = std::min(begin + GROUP_BATCH, count);
-    auto cluster = a.g.translations ? ClusterPair{} : ClusterPair::at(begin);
-    for (auto k = begin; k < end; ++k) {
-      groupPair(a, all, k, cluster, groups);
-      if (!a.g.translations) cluster.next();
+  std::erase_if(sites, [](const Columns& c) { return c.items.empty(); });
+  if (a.g.translations && !sites.empty()) index.update(a.g);
+  int workers = workerCount(count);
+  if (global.items.empty()) workers = std::min(workers, int(sites.size()));
+  std::vector<std::vector<double>> partial(workers);
+  std::atomic<size_t> next{0};
+  runWorkers(workers, [&](int worker) {
+    DerivativeGroups groups;
+    // A worker owns a whole site. Scheduling cannot change its sum order.
+    for (;;) {
+      const auto i = next.fetch_add(1, std::memory_order_relaxed);
+      if (i >= sites.size()) break;
+      const auto& local = sites[i];
+      auto flush = [&] {
+        for (const auto& g : groups.groups())
+          addPeak(a, window, local.items[g.tag]->row, g);
+        groups.clear();
+      };
+      long long batch = 0;
+      visitSite(a.g, index, local.items.front()->site,
+                [&](long long k, ClusterPair cluster) {
+                  groupPair(a, local, k, cluster, groups);
+                  if (++batch == GROUP_BATCH) {
+                    flush();
+                    batch = 0;
+                  }
+                });
+      flush();
     }
-    for (const auto& g : groups.groups())
-      addPeak(a, window, columns[g.tag].row, g);
+
+    if (global.items.empty()) return;
+    if (worker) partial[worker].resize(global.items.size() * a.npts);
+    auto output = [&](size_t j) {
+      return worker ? partial[worker].data() + j * a.npts
+                    : global.items[j]->row;
+    };
+    // Global columns have a fixed partition even in a mixed request.
+    const auto stride = count / workers, rest = count % workers;
+    const auto first = worker * stride + std::min<long long>(worker, rest);
+    const auto last = first + stride + (worker < rest);
+    for (auto begin = first; begin < last; begin += GROUP_BATCH) {
+      groups.clear();
+      const auto end = std::min(begin + GROUP_BATCH, last);
+      auto cluster = a.g.translations ? ClusterPair{} : ClusterPair::at(begin);
+      for (auto k = begin; k < end; ++k) {
+        groupPair(a, global, k, cluster, groups);
+        if (!a.g.translations) cluster.next();
+      }
+      for (const auto& g : groups.groups())
+        addPeak(a, window, output(g.tag), g);
+    }
+  });
+  for (int w = 1; w < workers; ++w) {
+    for (size_t j = 0; j < global.items.size(); ++j) {
+      double* out = global.items[j]->row;
+      const double* row = partial[w].data() + j * a.npts;
+      for (int i = 0; i < a.npts; ++i) out[i] += row[i];
+    }
   }
+  for (auto [to, from] : repeats) std::copy_n(from, a.npts, to);
 }
 
 }  // namespace kernels

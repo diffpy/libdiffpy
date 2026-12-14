@@ -22,26 +22,10 @@ namespace diffpy {
 namespace srreal {
 namespace kernels {
 
-void gaussianPolyWindowScalar(const GaussianPolyWindowArgs& a) {
-  if (a.fwhm <= 0.0) return;
-  int first = a.ilo, last = a.ihi;
-  if (a.cropped)
-    cropGaussianWindow(first, last, a.rlosteps, a.rstep, a.dist, a.fwhm,
-                       a.halfboundrel);
-  const double xlo = (double(a.rlosteps) + a.ilo) * a.rstep - a.dist;
-  for (int i = first; i < last; ++i) {
-    const double x = xlo + (i - a.ilo) * a.rstep;
-    const double xrel = x / a.fwhm;
-    const double y = a.peakheight * exp(-4 * std::numbers::ln2 * xrel * xrel);
-    const double yrdf = y * (x / a.dist + 1);
-    const double poly = a.c0 + x * (a.c1 + x * a.c2);
-    a.out[i] += a.scale * yrdf * poly;
-  }
-}
-
 namespace {
 
-void gaussianWindowScalar(const GaussianWindowArgs& a) {
+template <bool Polynomial, class Args>
+void addGaussianWindow(const Args& a) {
   if (a.fwhm <= 0.0) return;
   int first = a.ilo, last = a.ihi;
   if (a.cropped)
@@ -54,9 +38,17 @@ void gaussianWindowScalar(const GaussianWindowArgs& a) {
     const double y = a.peakheight * exp(-4 * std::numbers::ln2 * xrel * xrel);
     // Normalized by dist instead of r, see PeakProfile::addRDFPeak.
     const double yrdf = y * (x / a.dist + 1);
-    a.out[i] += a.scale * yrdf;
+    if constexpr (Polynomial) {
+      const double poly = a.c0 + x * (a.c1 + x * a.c2);
+      a.out[i] += a.scale * yrdf * poly;
+    } else {
+      a.out[i] += a.scale * yrdf;
+    }
   }
 }
+
+constexpr GaussianPolyWindow gaussianPolyWindowScalar = addGaussianWindow<true>;
+constexpr GaussianWindow gaussianWindowScalar = addGaussianWindow<false>;
 
 void debyeSumScalar(const DebyeSumArgs& a) {
   for (int kq = a.kqlo; kq < a.kqhi; ++kq) {
@@ -88,8 +80,8 @@ int bondCandidatesScalar(const BondCandidatesArgs& a) {
 
 const CalculationKernel& scalarCalculationKernel() {
   static constexpr auto kernel =
-    makeCPUKernel<gaussianWindowScalar, debyeSumScalar>("scalar",
-                                                        bondCandidatesScalar);
+    makeCPUKernel<gaussianWindowScalar, gaussianPolyWindowScalar,
+                  debyeSumScalar>("scalar", bondCandidatesScalar);
   return kernel;
 }
 

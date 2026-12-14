@@ -29,6 +29,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -142,6 +143,8 @@ class DLL_EXPORT PairTable {
 
 // Bound the number of pairs grouped before running the windows.
 constexpr long long GROUP_BATCH = 65536;
+int workerCount(long long pairs);
+void runWorkers(int nworkers, const std::function<void(int)>& run);
 
 /// Sums of the scales of the pairs that have the same distance and width.
 ///
@@ -227,9 +230,18 @@ bool assignPairWidth(PairWidthArgs&, const PeakWidthModel&);
 void addProfilePeak(const PeakProfile&, double* out, int npts, int rlosteps,
                     double rstep, double dist, double fwhm, double scale);
 
+/// Pair ranges by site. For periodic structures only the first end is
+/// already in site order. The second range indexes the list via reverse.
+struct PDFDerivativeIndex {
+  void update(const PairGeometryArgs&);
+  std::vector<std::size_t> first, second, reverse;
+  int version = -1;
+};
+
 /// What a calculator keeps for its sums over all pairs.
 struct PairSumState {
   PairTable table;
+  PDFDerivativeIndex derivatives;
   /// Immutable source for checking derivatives after in-place edits.
   StructureAdapterConstPtr evaluated;
   PairSumWorkspace* workspaceFor(const CalculationKernel& kernel);

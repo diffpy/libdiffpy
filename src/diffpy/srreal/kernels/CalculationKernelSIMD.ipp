@@ -131,21 +131,25 @@ struct SIMDKernel {
     return xsimd::select(BB::from_mask((m ^ (m - 1)) >> 1), t, B(0.0));
   }
 
-  static void gaussianWindow(const GaussianWindowArgs& args) {
+  template <bool Polynomial, class Args>
+  static void addGaussianWindow(const Args& args) {
     // Vector stores may alias anything, work on a copy of the arguments.
-    const GaussianWindowArgs a = args;
+    const Args a = args;
     if (a.fwhm <= 0.0) return;
     // exp(-b x^2) and its ratio over one vector step.
     const double b = 4 * M_LN2 / (a.fwhm * a.fwhm);
     const double wh = W * a.rstep;
     // Use the scalar kernel for NaN and for windows too far from the peak,
     // where b * x^2 or 2 * b * wh * |x| reach SAFE_EXPONENT.
-    const double xlo = (a.rlosteps + a.ilo) * a.rstep - a.dist;
-    const double xhi = (a.rlosteps + a.ihi) * a.rstep - a.dist;
+    const double xlo = (double(a.rlosteps) + a.ilo) * a.rstep - a.dist;
+    const double xhi = (double(a.rlosteps) + a.ihi) * a.rstep - a.dist;
     const double xfar = (-xlo > xhi) ? -xlo : xhi;
     const double reach = (xfar > 2 * wh) ? xfar : 2 * wh;
     if (!(b * xfar * reach < SAFE_EXPONENT)) {
-      scalarCalculationKernel().gaussianWindow(args);
+      if constexpr (Polynomial)
+        scalarCalculationKernel().gaussianPolyWindow(args);
+      else
+        scalarCalculationKernel().gaussianWindow(args);
       return;
     }
     const B negb(-b);
@@ -157,6 +161,13 @@ struct SIMDKernel {
     const B vinvdist(1.0 / a.dist);
     const B vnorm(a.scale * a.peakheight);
     const B one(1.0);
+    B c0, c1, c2, xstep;
+    if constexpr (Polynomial) {
+      c0 = B(a.c0);
+      c1 = B(a.c1);
+      c2 = B(a.c2);
+      xstep = B(wh);
+    }
     int first = a.ilo, last = a.ihi;
     if (a.cropped)
       cropGaussianWindow(first, last, a.rlosteps, a.rstep, a.dist, a.fwhm,
@@ -167,24 +178,40 @@ struct SIMDKernel {
     for (int i = first; i < last;) {
       const int iend = blockEnd(i, last);
       const int ivec = wholeEnd(i, iend);
-      const B xseed = steps * vrstep + vxlo;
-      B g = vnorm * xsimd::exp(negb * xseed * xseed);
-      B ratio = xsimd::exp(negb * (twowh * xseed + whwh));
-      B rscaled = xsimd::fma(xseed, vinvdist, one);
+      // Reseed x with the Gaussian to bound drift in the polynomial.
+      B x = steps * vrstep + vxlo;
+      B g = vnorm * xsimd::exp(negb * x * x);
+      B ratio = xsimd::exp(negb * (twowh * x + whwh));
+      B rscaled = xsimd::fma(x, vinvdist, one);
       // Advance before the loop, the next seeds then do not wait for it.
       steps += B(double(ivec - i));
       for (; i < ivec; i += W) {
-        addProduct(a.out + i, g, rscaled);
+        if constexpr (Polynomial) {
+          const B poly = xsimd::fma(x, xsimd::fma(x, c2, c1), c0);
+          addProduct(a.out + i, g * rscaled, poly);
+        } else {
+          addProduct(a.out + i, g, rscaled);
+        }
         g *= ratio;
         ratio *= ratiostep;
         rscaled += vrscalestep;
+        if constexpr (Polynomial) x += xstep;
       }
       if (i < iend) {
-        addProductPartial(a.out + i, g, rscaled, iend - i);
+        if constexpr (Polynomial) {
+          const B poly = xsimd::fma(x, xsimd::fma(x, c2, c1), c0);
+          addProductPartial(a.out + i, g * rscaled, poly, iend - i);
+        } else {
+          addProductPartial(a.out + i, g, rscaled, iend - i);
+        }
         return;
       }
     }
   }
+
+  static constexpr GaussianWindow gaussianWindow = addGaussianWindow<false>;
+  static constexpr GaussianPolyWindow gaussianPolyWindow =
+    addGaussianWindow<true>;
 
   static void debyeSum(const DebyeSumArgs& a) {
     // Debye-Waller factor exp(-alpha kq^2) and its ratio over W steps.
@@ -289,7 +316,8 @@ struct SIMDKernel {
 template <class Arch>
 constexpr CalculationKernel makeSIMDKernel(const char* name) {
   using K = SIMDKernel<Arch>;
-  return makeCPUKernel<K::gaussianWindow, K::debyeSum>(name, K::bondCandidates);
+  return makeCPUKernel<K::gaussianWindow, K::gaussianPolyWindow, K::debyeSum>(
+    name, K::bondCandidates);
 }
 
 }  // namespace

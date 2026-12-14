@@ -233,7 +233,6 @@ DLL_EXPORT const CalculationKernel& activeCalculationKernel();
 /// kernel when the active kernel is on a device.
 const CalculationKernel& pairSumKernel(bool cpuOnly);
 
-void gaussianPolyWindowScalar(const GaussianPolyWindowArgs&);
 PairSumStats cpuPDFPairSum(const PDFPairSumArgs&, GaussianWindow);
 PairSumStats cpuDebyePairSum(const DebyePairSumArgs&, DebyeSum);
 PairSumWorkspace* makeCPUWorkspace();
@@ -247,12 +246,12 @@ const CalculationKernel& avx512CalculationKernel();
 const CalculationKernel& neonCalculationKernel();
 
 /// Bind both the per-pair and batch entry points to the same instruction set.
-template <GaussianWindow Gaussian, DebyeSum Debye>
+template <GaussianWindow Gaussian, GaussianPolyWindow Poly, DebyeSum Debye>
 constexpr CalculationKernel makeCPUKernel(
   const char* name, int (*candidates)(const BondCandidatesArgs&)) {
   return {name,
           Gaussian,
-          gaussianPolyWindowScalar,
+          Poly,
           Debye,
           candidates,
           [](const PDFPairSumArgs& a) { return cpuPDFPairSum(a, Gaussian); },

@@ -37,8 +37,10 @@ struct PDFDerivativeColumn {
   double* row = nullptr;
 };
 
+struct PDFDerivativeIndex;
 void pdfDerivativeSum(const PDFPairSumArgs&,
-                      std::span<const PDFDerivativeColumn>);
+                      std::span<const PDFDerivativeColumn>,
+                      PDFDerivativeIndex&);
 
 /// Pair geometry before reducing the direction and the two displacements.
 struct PairDetail : Pair {

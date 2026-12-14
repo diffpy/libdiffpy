@@ -19,17 +19,23 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <future>
+#include <latch>
 #include <memory>
 #include <numbers>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <diffpy/srreal/GaussianProfile.hpp>
 #include <diffpy/srreal/JeongPeakWidth.hpp>
+#include <diffpy/srreal/LinearBaseline.hpp>
 #include <diffpy/srreal/PDFCalculator.hpp>
+#include <diffpy/srreal/ScaleEnvelope.hpp>
 #if __has_include(<diffpy/srreal/kernels/PairDerivatives.hpp>)
 #include <diffpy/srreal/kernels/PairDerivatives.hpp>
 #include <diffpy/srreal/kernels/PairTable.hpp>
@@ -591,7 +597,181 @@ void checkUpdate(const PeriodicStructureAdapterPtr& s, int site,
   });
 }
 
+// A perturbed 2x1x1 cell. Avoid nearly vanishing position columns, for
+// which the relative error of two summation orders is ill-conditioned.
+PeriodicStructureAdapterPtr largeCell() {
+  auto s = loadPeriodic("CaTiO3.stru", true);
+  const auto cell = cellOf(*s);
+  const int n = s->countSites();
+  s->setLatPar(2 * cell[0], cell[1], cell[2], 90, 90, 90);
+  for (int i = 0; i < n; ++i) {
+    Atom a = s->at(i);
+    a.xyz_cartn[0] += cell[0];
+    s->append(a);
+  }
+  for (int i = 0; i < s->countSites(); ++i)
+    for (int j = 0; j < 3; ++j)
+      s->at(i).xyz_cartn[j] += 0.15 * std::sin(3 * i + j);
+  return s;
+}
+
+void setupLarge(PDFCalculator& calc) {
+  setupJeong(calc);
+  calc.setRmax(16.731);
+  calc.setQmax(25);
+  calc.setDoubleAttr("qdamp", 0.03);
+  calc.setDoubleAttr("scale", 1.2);
+}
+
+bool sameBits(const QuantityType& a, const QuantityType& b) {
+  return std::ranges::equal(std::as_bytes(std::span(a)),
+                            std::as_bytes(std::span(b)));
+}
+
 }  // namespace
+
+TEST_CASE("TestPDFDerivatives::test_parallel_columns", "[PDFDerivatives]") {
+  KernelGuard guard;
+  const auto s = largeCell();
+  Parameters params;
+  for (int i = 0; i < s->countSites(); ++i) {
+    for (const char* name : {"x", "y", "z", "uiso"})
+      params.push_back({name, i});
+  }
+  setCalculationKernel("scalar");
+  PDFCalculator calc;
+  setupLarge(calc);
+  calc.eval(s);
+  const auto reference = calc.getPDFDerivatives(params);
+  REQUIRE(reference.size() == params.size());
+  testAllKernels([&] {
+    const auto rows = calc.getPDFDerivatives(params);
+    const auto again = calc.getPDFDerivatives(params);
+    checkRows(rows, reference);
+    REQUIRE(again.size() == params.size());
+    for (size_t i = 0; i < params.size(); ++i)
+      CHECK(sameBits(rows[i], again[i]));
+    // A lone site is handled by a single worker, even for a long list.
+    for (int site : {0, 17, s->countSites() - 1}) {
+      const size_t first = 4 * site;
+      const auto one =
+        calc.getPDFDerivatives({params[first], params[first + 1],
+                                params[first + 2], params[first + 3]});
+      REQUIRE(one.size() == 4);
+      for (size_t k = 0; k < one.size(); ++k)
+        CHECK(sameBits(one[k], rows[first + k]));
+    }
+  });
+}
+
+TEST_CASE("TestPDFDerivatives::test_parallel_mask", "[PDFDerivatives]") {
+  const auto s = largeCell();
+  const Parameters params = {{"x", 3},   {"delta2"},  {"u13", 17},
+                             {"gamma"},  {"uiso", 0}, {"a"},
+                             {"qbroad"}, {"y", 38},   {"gamma"}};
+  PDFCalculator calc;
+  setupLarge(calc);
+  calc.setTypeMask("Ti4+", "O2-", false);
+  calc.eval(s);
+  const auto rows = calc.getPDFDerivatives(params);
+  const auto again = calc.getPDFDerivatives(params);
+  REQUIRE(rows.size() == params.size());
+  REQUIRE(again.size() == params.size());
+  for (size_t i = 0; i < params.size(); ++i) {
+    INFO("column " << i);
+    CHECK(sameBits(rows[i], again[i]));
+    CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
+  }
+  // A change beyond the pair-table skin must rebuild the reverse ranges.
+  s->at(17).xyz_cartn[0] += 0.5;
+  calc.eval(s);
+  PDFCalculator fresh;
+  setupLarge(fresh);
+  fresh.setTypeMask("Ti4+", "O2-", false);
+  fresh.eval(s);
+  CHECK(calc.getPDFDerivatives(params) == fresh.getPDFDerivatives(params));
+}
+
+TEST_CASE("TestPDFDerivatives::test_parallel_cluster", "[PDFDerivatives]") {
+  // A triangle with more than two workers' worth of pairs. Its first and
+  // last sites each have pairs at only one end.
+  const auto cell = largeCell();
+  auto s = std::make_shared<AtomicStructureAdapter>();
+  for (int i = 0; i < 5; ++i) {
+    for (auto atom : *cell) {
+      atom.xyz_cartn[1] += i * cell->getLattice().b();
+      s->append(atom);
+    }
+  }
+  PDFCalculator calc;
+  setupLarge(calc);
+  calc.eval(s);
+  const Parameters params = {
+    {"x", 0}, {"uiso", 79}, {"delta2"}, {"u12", s->countSites() - 1}};
+  const auto rows = calc.getPDFDerivatives(params);
+  REQUIRE(rows.size() == params.size());
+  for (size_t i = 0; i < params.size(); ++i)
+    CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
+}
+
+TEST_CASE("TestPDFDerivatives::test_shared_structure", "[PDFDerivatives]") {
+  const auto s = largeCell();
+  const Parameters params = {{"uiso", 2}, {"b"},       {"delta2"},
+                             {"y", 19},   {"u11", 37}, {"z", 0}};
+  PDFCalculator a, b;
+  setupLarge(a);
+  setupLarge(b);
+  b.setDoubleAttr("delta2", 0.7);
+  a.eval(s);
+  b.eval(s);
+  const auto first = a.getPDFDerivatives(params);
+  const auto second = b.getPDFDerivatives(params);
+  std::latch start(2);
+  auto pending = std::async(std::launch::async, [&] {
+    start.arrive_and_wait();
+    return a.getPDFDerivatives(params);
+  });
+  start.arrive_and_wait();
+  const auto other = b.getPDFDerivatives(params);
+  CHECK(pending.get() == first);
+  CHECK(other == second);
+}
+
+TEST_CASE("TestPDFDerivatives::test_caller_thread", "[PDFDerivatives]") {
+  struct Envelope : ScaleEnvelope {
+    const std::thread::id owner = std::this_thread::get_id();
+    mutable size_t calls = 0;
+    double operator()(const double& r) const override {
+      if (owner != std::this_thread::get_id())
+        throw std::logic_error("envelope on worker");
+      ++calls;
+      return ScaleEnvelope::operator()(r);
+    }
+  };
+  struct Baseline : LinearBaseline {
+    double operator()(const double& r) const override {
+      return 2 * LinearBaseline::operator()(r);
+    }
+    const std::thread::id owner = std::this_thread::get_id();
+    const std::string& type() const override {
+      if (owner != std::this_thread::get_id())
+        throw std::logic_error("baseline on worker");
+      return LinearBaseline::type();
+    }
+  };
+  PDFCalculator calc;
+  setupLarge(calc);
+  const auto envelope = std::make_shared<Envelope>();
+  calc.addEnvelope(envelope);
+  calc.eval(largeCell());
+  envelope->calls = 0;
+  CHECK(calc.getPDFDerivatives(LATTICE).size() == LATTICE.size());
+  CHECK(envelope->calls == calc.getExtendedRgrid().size());
+  calc.setBaseline(std::make_shared<Baseline>());
+  calc.eval();
+  checkUnavailable(calc, {"a"}, "baseline");
+  CHECK(calc.hasPDFDerivative({"x", 0}));
+}
 
 TEST_CASE("TestPDFDerivatives::test_width_models", "[PDFDerivatives]") {
   const auto stru = loadPeriodic("CaTiO3.stru");

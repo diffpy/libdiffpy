@@ -163,22 +163,26 @@ vector<QuantityType> PDFCalculator::getPDFDerivatives(
     rv[i].resize(args.npts);
     columns[i].row = rv[i].data();
   }
-  kernels::pdfDerivativeSum(args, columns);
+  kernels::pdfDerivativeSum(args, columns, mallpairs.pairsum->derivatives);
 
   // Evaluate user envelopes once, on the calling thread.
   const auto grid = this->getExtendedRgrid();
   const auto factors =
     this->applyEnvelopes(grid, QuantityType(grid.size(), 1.0));
-  for (size_t i = 0; i < columns.size(); ++i) {
-    auto pdf = this->extendedRDFperR(rv[i], grid);
-    if (columns[i].slope != 0.0)
-      for (size_t j = 0; j < pdf.size(); ++j)
-        pdf[j] += columns[i].slope * grid[j];
-    pdf = this->filterQRange(std::move(pdf));
-    for (size_t j = 0; j < pdf.size(); ++j) pdf[j] *= factors[j];
-    this->cutRipplePoints(pdf);
-    rv[i] = std::move(pdf);
-  }
+  const int workers =
+    min(int(columns.size()), kernels::workerCount(kernels::pairCount(args.g)));
+  kernels::runWorkers(workers, [&](int worker) {
+    for (size_t i = worker; i < columns.size(); i += workers) {
+      auto pdf = this->extendedRDFperR(rv[i], grid);
+      if (columns[i].slope != 0.0)
+        for (size_t j = 0; j < pdf.size(); ++j)
+          pdf[j] += columns[i].slope * grid[j];
+      pdf = this->filterQRange(std::move(pdf));
+      for (size_t j = 0; j < pdf.size(); ++j) pdf[j] *= factors[j];
+      this->cutRipplePoints(pdf);
+      rv[i] = std::move(pdf);
+    }
+  });
   return rv;
 }
 
