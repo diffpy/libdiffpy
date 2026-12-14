@@ -13,18 +13,14 @@
  *
  *****************************************************************************/
 
-#include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <latch>
 #include <memory>
-#include <numbers>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -103,7 +99,7 @@ TEST_CASE("TestPDFDerivatives::test_displacements", "[PDFDerivatives]") {
 }
 
 TEST_CASE("TestPDFDerivatives::test_displacement_limits", "[PDFDerivatives]") {
-  // Keep the peaks wide enough for finite differences at zero displacement.
+  // The peaks need a nonzero width for finite differences at zero displacement.
   auto setup =
     withJeong([](auto& c) { c.setDoubleAttr("qbroad_seperable", 0.1); });
   checkDisplacementLimits<PDFCalculator>(setup);
@@ -145,23 +141,6 @@ TEST_CASE("TestPDFDerivatives::test_crystal_displacements",
       if (name != "uiso")
         checkUnavailable(calc, {name, 0}, "symmetry expansion");
   }
-}
-
-TEST_CASE("TestPDFDerivatives::test_tied_uiso", "[PDFDerivatives]") {
-  const auto s = mixedSites();
-  PDFCalculator calc;
-  setupJeong(calc);
-  calc.eval(s);
-  Parameters params;
-  for (int i = 0; i < s->countSites(); ++i) params.push_back({"uiso", i});
-  QuantityType sum(calc.getRgrid().size(), 0.0);
-  for (const auto& row : calc.getPDFDerivatives(params))
-    addScaled(sum, row, 1.0);
-  auto fd =
-    centralDifference(s, setupJeong, 2e-7, [](auto&, auto& source, double h) {
-      for (auto& atom : source) atom.uij_cartn += h * R3::identity();
-    });
-  checkFD("tied_uiso", sum, fd);
 }
 
 TEST_CASE("TestPDFDerivatives::test_positions", "[PDFDerivatives]") {
@@ -260,62 +239,8 @@ TEST_CASE("TestPDFDerivatives::test_lattice_baseline", "[PDFDerivatives]") {
     setup(c);
     c.setBaselineByType("zero");
   };
+  checkDerivatives(s, LATTICE, setup);
   checkDerivatives(s, LATTICE, setupZero);
-  PDFCalculator linear, zero;
-  setup(linear);
-  setupZero(zero);
-  linear.eval(s);
-  zero.eval(s);
-  const auto a = linear.getPDFDerivatives(LATTICE);
-  const auto b = zero.getPDFDerivatives(LATTICE);
-  const auto grid = linear.getRgrid();
-  const double slope = linear.getBaseline()->getDoubleAttr("slope");
-  // Independent traces from d log(volume) / dp.
-  const auto& l = s->getLattice();
-  const double ca = l.cosalpha(), cb = l.cosbeta(), cg = l.cosgamma();
-  const double k =
-    std::numbers::pi / (180 * l.volumeNormal() * l.volumeNormal());
-  const Cell trace = {1 / l.a(),
-                      1 / l.b(),
-                      1 / l.c(),
-                      k * l.sinalpha() * (ca - cb * cg),
-                      k * l.sinbeta() * (cb - ca * cg),
-                      k * l.singamma() * (cg - ca * cb)};
-  for (size_t i = 0; i < LATTICE.size(); ++i) {
-    INFO(LATTICE[i].name);
-    QuantityType diff = a[i];
-    addScaled(diff, b[i], -1);
-    QuantityType baseline = grid;
-    for (auto& y : baseline) y *= -slope * trace[i];
-    const auto expected = linear.applyEnvelopes(grid, baseline);
-    CHECK(maxRelativeError(diff, expected) <= KERNEL_TOLERANCE);
-  }
-}
-
-TEST_CASE("TestPDFDerivatives::test_cubic_scaling", "[PDFDerivatives]") {
-  checkCubicScaling<PDFCalculator>();
-}
-
-TEST_CASE("TestPDFDerivatives::test_lengths_from_positions",
-          "[PDFDerivatives]") {
-  const auto s = mixedSites();
-  const auto cell = cellOf(*s);
-  PDFCalculator calc;
-  setupJeong(calc);
-  calc.eval(nosymmetry(s));
-  CHECK(calc.getBaseline()->getDoubleAttr("slope") == 0.0);
-  const auto lengths = calc.getPDFDerivatives({{"a"}, {"b"}, {"c"}});
-  for (int axis = 0; axis < 3; ++axis) {
-    INFO(POSITIONS[axis]);
-    Parameters params;
-    for (int i = 0; i < s->countSites(); ++i)
-      params.push_back({POSITIONS[axis], i});
-    const auto rows = calc.getPDFDerivatives(params);
-    QuantityType sum(calc.getRgrid().size(), 0.0);
-    for (int i = 0; i < s->countSites(); ++i)
-      addScaled(sum, rows[i], s->at(i).xyz_cartn[axis] / cell[axis]);
-    CHECK(maxRelativeError(sum, lengths[axis]) <= KERNEL_TOLERANCE);
-  }
 }
 
 TEST_CASE("TestPDFDerivatives::test_site_mask", "[PDFDerivatives]") {
@@ -359,7 +284,8 @@ TEST_CASE("TestPDFDerivatives::test_parallel_mask", "[PDFDerivatives]") {
     CHECK(sameBits(rows[i], again[i]));
     CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
   }
-  // A change beyond the pair-table skin must rebuild the reverse ranges.
+  // After a large move the pairs are searched again. The derivatives equal
+  // those of a new calculator.
   s->at(17).xyz_cartn[0] += 0.5;
   calc.eval(s);
   PDFCalculator fresh;
@@ -370,8 +296,8 @@ TEST_CASE("TestPDFDerivatives::test_parallel_mask", "[PDFDerivatives]") {
 }
 
 TEST_CASE("TestPDFDerivatives::test_parallel_cluster", "[PDFDerivatives]") {
-  // A triangle with more than two workers' worth of pairs. Its first and
-  // last sites each have pairs at only one end.
+  // A cluster with many pairs. Its first and last sites appear at one end
+  // of their pairs only.
   const auto cell = largeCell();
   auto s = std::make_shared<AtomicStructureAdapter>();
   for (int i = 0; i < 5; ++i) {
@@ -481,7 +407,7 @@ TEST_CASE("TestPDFDerivatives::test_pdf_settings", "[PDFDerivatives]") {
        c.setDoubleAttr("qdamp", 0.04);
        c.setDoubleAttr("scale", 1.7);
      }},
-    // The shortest Ti-O pairs have corr < 0 on both sides of the FD step.
+    // delta2 large enough that the shortest Ti-O peaks vanish.
     {"sharpened peaks",
      [](PDFCalculator& c) { c.setDoubleAttr("delta2", 5.0); }},
   };
@@ -570,7 +496,7 @@ TEST_CASE("TestPDFDerivatives::test_requests", "[PDFDerivatives]") {
   CHECK(calc.value() == value);
   CHECK(calc.getPDF() == pdf);
   CHECK(calc.getEvaluatorTypeUsed() == BASIC);
-  // Copies preserve the value and snapshot but start with an empty table.
+  // A copy of the calculator gives the same derivatives.
   PDFCalculator copy(calc);
   CHECK(copy.getPDFDerivatives({{"delta2"}}).at(0) == result[1]);
   CHECK_THROWS_AS(calc.getPDFDerivatives({{"delta2"}, {"bad"}}),

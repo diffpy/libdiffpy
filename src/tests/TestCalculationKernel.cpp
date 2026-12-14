@@ -387,14 +387,13 @@ TEST_CASE("TestCalculationKernel::test_gaussian_poly_window",
       const auto ddist = poly(-1 / d, 2 * b, 0);
       const auto dfwhm = poly(-1 / w, 0, 2 * b / w);
       CHECK(value == window(d, w));
-      // Maximum error relative to the largest absolute FD derivative.
       CHECK(maxRelativeError(ddist, difference(h, 0)) <= 1e-8);
       CHECK(maxRelativeError(dfwhm, difference(0, h)) <= 1e-8);
       if (args.cropped) {
         const double bound = profile->xboundhi(w);
         for (int i = 0; i < n; ++i) {
           const double x = std::abs((args.rlosteps + i) * step - d);
-          // Neither central difference moves the cutoff across a grid point.
+          // The cutoff must stay between the same grid points for both steps.
           REQUIRE(std::abs(x - bound) > 2 * h);
           if (x < bound) continue;
           CHECK(value[i] == 0.0);
@@ -426,7 +425,7 @@ TEST_CASE("TestCalculationKernel::test_gaussian_poly_kernels",
         expected.data(), lo, hi, 100, 0.01, d, w, -1.5, 2.0, cropped, 1.5};
       GaussianPolyWindowArgs a{peak, 0.4, -1.3, 2.5};
       if (w > 0.0) scalar.gaussianPolyWindow(a);
-      // Check accumulation even when the active kernel is scalar.
+      // A nonzero starting value reveals whether the kernel adds to it.
       for (double& y : expected) y += fill;
       a.out = actual.data();
       kernel.gaussianPolyWindow(a);
@@ -435,13 +434,13 @@ TEST_CASE("TestCalculationKernel::test_gaussian_poly_kernels",
     };
     for (bool cropped : {false, true}) {
       for (double w : {-0.5, 0.0, 0.12, 0.68}) check(3, 528, 3.657, w, cropped);
-      // Every last-vector length, including across the longest reseed block.
+      // Every window length up to 641 points.
       for (int n = 0; n <= 641; ++n) {
         const int lo = n % 5;
         check(lo, lo + n, (100 + lo + n * 0.5 + 0.37) * 0.01,
               std::max(8, n) * 0.01 / 4, cropped);
       }
-      // Reseeding too far from the peak must fall back to the scalar window.
+      // Windows that extend far from the peak.
       check(0, 2000, 11.0, 0.05, cropped);
       check(0, 1010, 11.0, 0.05, cropped);
       check(990, 2000, 11.0, 0.05, cropped);
@@ -510,7 +509,8 @@ TEST_CASE("TestCalculationKernel::test_width_gradient_limits",
     CHECK(g.dwidth == 0.0);
   };
   const PairWidthArgs jeong{PairWidthArgs::Jeong, 0, 4, 0, 0.125, 0};
-  // Nonpositive corr suppresses even the separate broadening.
+  // Where the Jeong sharpening factor is not positive the width is zero
+  // and so is every derivative.
   for (double d : {0.0, 1.0, 2.0}) check(jeong, d, 0.02, 0, 0);
   for (double msd : {-0.01, 0.0}) {
     check(jeong, 4.0, msd, 0.125, 4.0);
@@ -627,7 +627,7 @@ TEST_CASE("TestCalculationKernel::test_window_lengths", "[CalculationKernel]") {
               CHECK(maxRelativeError(actual, reference) <= KERNEL_TOLERANCE);
               CHECK(sameUntouched(actual, reference, fill));
 
-              // Pointwise derivative with the same cutoff as the value.
+              // The derivative and the value stop at the same Q.
               QuantityType derivative(hi + padding, fill);
               DebyeDerivativeArgs a{args, 0.4, -1.3, 0.17};
               a.out = derivative.data();

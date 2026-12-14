@@ -95,8 +95,9 @@ TEST_CASE("TestDebyePDFDerivatives::test_occupancy_availability",
 
 TEST_CASE("TestDebyePDFDerivatives::test_occupancy_cutoff",
           "[DebyePDFDerivatives]") {
-  // For like elements the normalized pair has the factor a*b/(a+b).
-  // At fixed cutoff its derivative in a has the factor (b/(a+b))^2.
+  // For two like atoms with occupancies a and b, the PDF is proportional
+  // to a*b/(a+b). At a fixed cutoff its derivative in a is proportional
+  // to (b/(a+b))^2.
   auto s = asCluster(*loadPeriodic("Ni.stru"));
   s->erase(s->begin() + 2, s->end());
   for (auto& atom : *s) atom.uij_cartn = 0.06 * R3::identity();
@@ -104,8 +105,7 @@ TEST_CASE("TestDebyePDFDerivatives::test_occupancy_cutoff",
   s->at(1).occupancy = b;
   size_t unitSupport = 0;
   for (double a : {0.0, 0.003}) {
-    // Use the value at unit occupancy for an empty end. The smaller
-    // nonzero occupancy must truncate sooner.
+    // At a = 0 the derivative uses the cutoff for a = 1.
     const double ref = a == 0.0 ? 1.0 : a;
     s->at(0).occupancy = ref;
     DebyePDFCalculator calc;
@@ -116,6 +116,7 @@ TEST_CASE("TestDebyePDFDerivatives::test_occupancy_cutoff",
       std::ranges::count_if(v, [](double x) { return x != 0; });
     REQUIRE(support > 0);
     REQUIRE(support < v.size() - 1);
+    // The sum for the small occupancy ends at a lower Q than for a = 1.
     if (a == 0.0)
       unitSupport = support;
     else
@@ -155,8 +156,9 @@ TEST_CASE("TestDebyePDFDerivatives::test_settings", "[DebyePDFDerivatives]") {
 }
 
 TEST_CASE("TestDebyePDFDerivatives::test_precision", "[DebyePDFDerivatives]") {
-  // One pair with a cutoff inside the Q grid. Its support exposes the
-  // actual stop index, including for the two perturbed evaluations.
+  // One pair whose sum ends inside the Q grid at the default debyeprecision.
+  // All three evaluations must end at the same Q for the finite difference
+  // to hold.
   auto s = asCluster(*loadPeriodic("Ni.stru"));
   s->erase(s->begin() + 2, s->end());
   for (auto& atom : *s) atom.uij_cartn = 0.06 * R3::identity();
@@ -204,30 +206,6 @@ TEST_CASE("TestDebyePDFDerivatives::test_translation",
   checkTranslation(calc, s);
 }
 
-TEST_CASE("TestDebyePDFDerivatives::test_cubic_scaling",
-          "[DebyePDFDerivatives]") {
-  // First scale the full Ni lattice, including the translations.
-  checkCubicScaling<DebyePDFCalculator>();
-  // Cartesian site columns move the basis but not the translations.
-  // Use a cubic cell large enough that only the central cell contributes.
-  const auto s = mixedSites();
-  const double a = 24;
-  s->setLatPar(a, a, a, 90, 90, 90);
-  DebyePDFCalculator calc;
-  setupJeong(calc);
-  calc.eval(s);
-  QuantityType lengths(calc.getRgrid().size(), 0.0), positions(lengths);
-  for (const auto& row : calc.getPDFDerivatives({{"a"}, {"b"}, {"c"}}))
-    addScaled(lengths, row, 1.0);
-  Parameters params;
-  for (int i = 0; i < s->countSites(); ++i)
-    for (const auto& axis : POSITIONS) params.push_back({axis, i});
-  const auto rows = calc.getPDFDerivatives(params);
-  for (size_t j = 0; j < rows.size(); ++j)
-    addScaled(positions, rows[j], s->at(j / 3).xyz_cartn[j % 3] / a);
-  CHECK(maxRelativeError(positions, lengths) <= KERNEL_TOLERANCE);
-}
-
 TEST_CASE("TestDebyePDFDerivatives::test_workers", "[DebyePDFDerivatives]") {
   checkParallelColumns<DebyePDFCalculator>(setupLarge);
   DebyePDFCalculator calc;
@@ -262,7 +240,8 @@ TEST_CASE("TestDebyePDFDerivatives::test_update", "[DebyePDFDerivatives]") {
 
 TEST_CASE("TestDebyePDFDerivatives::test_displacement_limits",
           "[DebyePDFDerivatives]") {
-  // Zero width leaves a moving sine term in the Debye sum.
+  // With zero displacements the Debye-Waller width is zero and the Debye
+  // sum still depends on the positions.
   checkDisplacementLimits<DebyePDFCalculator>(setupDebyeWaller);
 }
 

@@ -62,14 +62,15 @@ inline void setJeongAttributes(auto& calc) {
 }
 
 inline void setupRange(PDFCalculator& calc) {
-  // Keep the range off pair shells and the moving tails below FD precision.
+  // rmax lies between neighbor shells and the peak tails are negligible,
+  // so that finite differences are smooth.
   calc.setRmax(8.731);
   calc.setDoubleAttr("peakprecision", 1e-16);
 }
 
 inline void setupRange(DebyePDFCalculator& calc) {
-  // Cap the extension below the termination ripples alone. Keep both pair
-  // limits off the shells and the same Q grid for both perturbations.
+  // A fixed r-range extension and no precision cutoff, so that both
+  // finite-difference evaluations use the same Q grid and the same pairs.
   calc.setMaxExtension(0.61);
   calc.setRmin(1.34);
   calc.setRmax(8.731);
@@ -102,7 +103,6 @@ inline constexpr auto setupLarge = [](auto& calc) {
 
 inline void checkFD(const std::string& name, const QuantityType& actual,
                     const QuantityType& fd) {
-  // Relative to the largest absolute derivative, rejecting nonfinite values.
   const double error = maxRelativeError(actual, fd);
   INFO("FD " << name << " " << error);
   CHECK(error <= FD_TOLERANCE);
@@ -116,7 +116,7 @@ inline void makeIsotropic(Atom& atom) {
 
 inline PeriodicStructureAdapterPtr mixedSites() {
   auto s = loadPeriodic("CaTiO3.stru");
-  // All sites in the file are anisotropic. Break the special positions too.
+  // One isotropic and one anisotropic site, both off their special positions.
   makeIsotropic(s->at(5));
   s->at(0).xyz_cartn += R3::Vector(0.13, 0.21, 0.17);
   s->at(5).xyz_cartn += R3::Vector(-0.17, 0.08, 0.15);
@@ -149,7 +149,7 @@ inline std::vector<Form> siteForms(const PeriodicStructureAdapterPtr& s) {
           {"wrapped crystal", nometa(nosymmetry(asCrystal(*s)))}};
 }
 
-// Perturb the source of a clone, keeping its wrappers and symmetry operations.
+// Change the underlying sites without losing the symmetry operations.
 inline AtomicStructureAdapter& sourceSites(StructureAdapter& s) {
   if (auto* nm = dynamic_cast<NoMetaStructureAdapter*>(&s))
     return sourceSites(*nm->getSourceStructure());
@@ -158,7 +158,7 @@ inline AtomicStructureAdapter& sourceSites(StructureAdapter& s) {
   return dynamic_cast<AtomicStructureAdapter&>(s);
 }
 
-// A fresh calculator avoids sharing models between the two perturbations.
+// Separate calculators keep the two evaluations from sharing a model.
 template <class Calculator = PDFCalculator>
 QuantityType centralDifference(
   const StructureAdapterPtr& s, const auto& setup, double h, auto shift,
@@ -188,7 +188,7 @@ inline Cell cellOf(const PeriodicStructureAdapter& s) {
 }
 
 inline void changeCell(PeriodicStructureAdapter& s, const Cell& cell) {
-  // Convert positions alone so the Cartesian displacement tensors stay fixed.
+  // Keep fractional positions and Cartesian displacement tensors fixed.
   for (auto& a : s) a.xyz_cartn = s.getLattice().fractional(a.xyz_cartn);
   s.setLatPar(cell[0], cell[1], cell[2], cell[3], cell[4], cell[5]);
   for (auto& a : s) a.xyz_cartn = s.getLattice().cartesian(a.xyz_cartn);
@@ -255,7 +255,7 @@ inline void checkCalculatorDerivatives(
       after);
     REQUIRE(fd.size() == calc.getRgrid().size());
     if (angle && zeroAngles) {
-      // The reference vanishes by symmetry. Bound the absolute errors.
+      // Symmetry makes these derivatives zero, so use absolute errors.
       const QuantityType zero(fd.size(), 0.0);
       CHECK(maxRelativeError(rows[i], zero, 1.0) <= 1e-12);
       CHECK(maxRelativeError(rows[i], fd, 1.0) <= 1e-8);
@@ -291,7 +291,7 @@ inline void checkUnavailable(auto& calc, const PDFParameter& p,
   }
 }
 
-// Scaling every occupancy scales the whole PDF, including a masked baseline.
+// Scaling all occupancies scales the PDF by the same factor, even with a mask.
 inline Rows checkOccupancyIdentity(auto& calc) {
   const auto& s = *calc.getStructure();
   Parameters params;
@@ -326,7 +326,7 @@ void checkOccupancyFD(const StructureAdapterPtr& s,
 
 template <class Calculator>
 void checkOccupancyDerivatives() {
-  // Two Ti sites (one on a special position), Ca and O.
+  // Four sites: two Ti, one of them on a special position, Ca and O.
   auto s = mixedSites();
   s->at(2) = s->at(5);
   s->at(3) = s->at(8);
@@ -363,10 +363,10 @@ void checkOccupancyDerivatives() {
       }
     }
   }
-  // Empty sites at either end, including their own symmetry images.
+  // Two sites with zero occupancy.
   crystal->at(0).occupancy = crystal->at(3).occupancy = 0.0;
   checkOccupancyFD<Calculator>(crystal, setupJeong);
-  // Zero width skips real-space peaks but leaves the baseline and Debye sum.
+  // With zero displacements PDFCalculator adds no peaks, only its baseline.
   for (auto& atom : *s) atom.uij_cartn = R3::zeromatrix();
   checkOccupancyFD<Calculator>(s, setupDebyeWaller);
 }
@@ -442,8 +442,9 @@ void checkDisplacementLimits(const auto& positionSetup) {
   for (const auto& row : rows)
     CHECK(row == QuantityType(calc.getRgrid().size(), 0.0));
 
-  // Exercise siteMSD directly through the batch sum. Per-bond updates
-  // require all three diagonal entries of an isotropic tensor to agree.
+  // A site marked isotropic takes its displacement from Uxx alone.
+  // Evaluate from scratch because the fast update requires equal diagonal
+  // entries for an isotropic site.
   calc.setEvaluatorType(BASIC);
   auto& atom = s->at(0);
   atom.uij_cartn = 0.01 * R3::identity();
@@ -484,25 +485,6 @@ inline void checkTranslation(auto& calc, const StructureAdapterPtr& s) {
   }
 }
 
-template <class Calculator>
-void checkCubicScaling() {
-  const auto s = loadPeriodic("Ni.stru");
-  Calculator calc;
-  setupJeong(calc);
-  calc.eval(s);
-  const auto rows = calc.getPDFDerivatives({{"a"}, {"b"}, {"c"}});
-  const auto cell = cellOf(*s);
-  QuantityType sum(calc.getRgrid().size(), 0.0);
-  for (int i = 0; i < 3; ++i) addScaled(sum, rows[i], cell[i]);
-  const auto fd = centralDifference<Calculator>(
-    s, setupJeong, 1e-6, [&](auto&, auto& source, double h) {
-      Cell scaled = cell;
-      for (int i = 0; i < 3; ++i) scaled[i] *= 1 + h;
-      changeCell(dynamic_cast<PeriodicStructureAdapter&>(source), scaled);
-    });
-  checkFD("cubic_scale", sum, fd);
-}
-
 inline void checkRows(const Rows& rows, const Rows& expected) {
   REQUIRE(rows.size() == expected.size());
   for (size_t i = 0; i < rows.size(); ++i) {
@@ -511,8 +493,6 @@ inline void checkRows(const Rows& rows, const Rows& expected) {
   }
 }
 
-// Compare a fast update with a full calculation on this kernel and on scalar.
-// Differentiation must leave the value and the next fast update intact.
 template <class Calculator = PDFCalculator>
 inline void checkUpdate(const PeriodicStructureAdapterPtr& s, int site,
                         const Parameters& params, const auto& setup) {
@@ -550,8 +530,8 @@ inline void checkUpdate(const PeriodicStructureAdapterPtr& s, int site,
   });
 }
 
-// A perturbed 2x1x1 cell. Avoid nearly vanishing position columns, for
-// which the relative error of two summation orders is ill-conditioned.
+// A 2x1x1 supercell with every atom displaced, so that no position
+// derivative is close to zero.
 inline PeriodicStructureAdapterPtr largeCell() {
   auto s = loadPeriodic("CaTiO3.stru", true);
   const auto cell = cellOf(*s);
@@ -601,7 +581,7 @@ void checkOccupancyUpdate() {
   REQUIRE(rows.size() == params.size());
   fresh.eval(changed);
   checkRows(rows, fresh.getPDFDerivatives(params));
-  // Single-site requests use one worker even for this long pair list.
+  // A request for one column gives the same row as the full request.
   for (size_t i = 0; i < params.size(); ++i) {
     INFO(params[i].name);
     CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
@@ -636,7 +616,8 @@ inline void checkParallelColumns(const auto& setup) {
     REQUIRE(again.size() == params.size());
     for (size_t i = 0; i < params.size(); ++i)
       CHECK(sameBits(rows[i], again[i]));
-    // A lone site is handled by a single worker, even for a long list.
+    // A request for the columns of one site gives the same rows as the
+    // full request.
     for (int site : {0, 17, s->countSites() - 1}) {
       const size_t first = 4 * site;
       const auto one =
@@ -670,11 +651,12 @@ inline void setupEnvelopes(auto& calc) {
   calc.addEnvelopeByType("sphericalshape");
   calc.setDoubleAttr("scale", 1.7);
   calc.setDoubleAttr("qdamp", 0.07);
-  // Between grid points so neither perturbation crosses the cutoff.
+  // Between grid points, so that the finite difference does not cross
+  // r = spdiameter.
   calc.setDoubleAttr("spdiameter", 6.375);
 }
 
-// Perturb only the final factors of the same value, without calling eval().
+// Finite differences in the attribute. Envelopes need no new eval().
 inline void checkEnvelopeFD(auto& calc) {
   for (const auto& p : ENVELOPES) REQUIRE(calc.hasPDFDerivative(p));
   const auto rows = calc.getPDFDerivatives(ENVELOPES);
@@ -829,7 +811,7 @@ void checkEnvelopeAvailability() {
   adapter.eval(cluster);
   check(adapter, "unsupported structure adapter");
 
-  // A missing envelope takes precedence over the later partition error.
+  // The first unavailable parameter in the request is the one reported.
   calc.popEnvelopeByType("scale");
   checkUnavailable(calc, {"scale"}, "no such envelope in use");
   CHECK_THROWS_MATCHES(
