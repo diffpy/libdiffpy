@@ -89,6 +89,7 @@ const std::vector<const CalculationKernel*>& cudaKernels() {
       kernels::cudaDebyePairSum,
       kernels::makeCudaWorkspace,
       true,
+      kernels::cudaPDFDerivativeSum,
     };
     static const CalculationKernel mixed = {
       "cuda-mixed",
@@ -101,6 +102,7 @@ const std::vector<const CalculationKernel*>& cudaKernels() {
       kernels::cudaDebyePairSumMixed,
       kernels::makeCudaWorkspace,
       true,
+      kernels::cudaPDFDerivativeSumMixed,
     };
     rv = {&doubles, &mixed};
 #endif

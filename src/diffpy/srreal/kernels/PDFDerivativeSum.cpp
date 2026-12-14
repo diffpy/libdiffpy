@@ -178,14 +178,18 @@ struct Columns {
   bool moving = false, tensors = false, tied = false;
   bool occupancyOnly = true, widthParameters = false;
 
-  double* add(const PDFDerivativeColumn& c, size_t siteCount, int nsites = 0) {
-    const bool dense = c.allPairs() || siteCount == size_t(nsites);
+  double* add(const PDFDerivativeColumn& c) {
     for (const auto* item : items)
       if (item->terms == c.terms && item->lattice == c.lattice &&
           item->widths == c.widths)
         return item->row;
-    const size_t j = items.size();
     items.push_back(&c);
+    return nullptr;
+  }
+
+  void index(size_t j, size_t siteCount, int nsites = 0) {
+    const auto& c = *items[j];
+    const bool dense = c.allPairs() || siteCount == size_t(nsites);
     moving |= c.lattice.has_value();
     occupancyOnly &= !c.allPairs();
     widthParameters |= !c.widths.empty();
@@ -216,9 +220,164 @@ struct Columns {
         bySite[index].push_back({j, terms});
       }
     }
-    return nullptr;
   }
 };
+
+/// A column's owner depends only on its sites, never on the other columns.
+struct ColumnGroups {
+  using SiteGroups = std::map<std::vector<int>, Columns>;
+  SiteGroups local;
+  Columns global;
+  std::vector<std::pair<double*, double*>> repeats;
+
+  ColumnGroups(std::span<const PDFDerivativeColumn> columns, size_t maxSites,
+               int cpuSites = 0) {
+    for (const auto& c : columns) {
+      std::vector<int> sites;
+      for (const auto& t : c.terms)
+        if (sites.empty() || sites.back() != t.site) sites.push_back(t.site);
+      const bool shared = c.allPairs() || sites.size() > maxSites;
+      auto& group = shared ? global : local[sites];
+      if (double* row = group.add(c))
+        repeats.emplace_back(c.row, row);
+      else if (cpuSites)
+        group.index(group.items.size() - 1, sites.size(),
+                    shared ? cpuSites : 0);
+    }
+  }
+
+  void copyRepeats(int npts) const {
+    for (auto [to, from] : repeats) std::copy_n(from, npts, to);
+  }
+};
+
+/// Consecutive rows for the device and their destinations on the host.
+struct FlatColumns {
+  std::vector<DerivativeItem> items;
+  std::vector<int> sites;
+  std::vector<size_t> starts;
+  std::vector<Term> terms;
+  std::vector<DerivativeCommon> common;
+  std::vector<unsigned> active;
+  std::vector<double*> rows;
+  int maxcolumns = 0;
+
+  void add(const PDFDerivativeColumn& c, std::span<const int> group,
+           int nsites) {
+    auto& item = items.back();
+    const unsigned bit = 1u << item.columns++;
+    maxcolumns = std::max(maxcolumns, item.columns);
+    rows.push_back(c.row);
+    if (group.empty()) {
+      auto& d = common.emplace_back();
+      active.resize(nsites);
+      d.hasLattice = c.lattice.has_value();
+      item.moving |= d.hasLattice;
+      if (c.lattice)
+        for (int i = 0; i < 3; ++i)
+          for (int j = 0; j < 3; ++j) d.lattice[3 * i + j] = (*c.lattice)(i, j);
+      d.hasWidths = !c.widths.empty();
+      item.widths |= d.hasWidths;
+      WidthGradient rates{};
+      for (auto [width, rate] : c.widths) rates.*width += rate;
+      d.delta1 = rates.ddelta1;
+      d.delta2 = rates.ddelta2;
+      d.qbroad = rates.dqbroad;
+      d.qbroadsep = rates.dqbroadsep;
+      d.width = rates.dwidth;
+    }
+    auto it = c.terms.begin();
+    for (int i = 0; i < nsites; ++i) {
+      const int site = group.empty() ? i : group[i];
+      starts.push_back(terms.size());
+      while (it != c.terms.end() && it->site == site) {
+        item.moving |= it->kind == Term::Position;
+        item.tensors |= it->kind == Term::Uij;
+        terms.push_back(*it++);
+      }
+      if (group.empty() && (c.allPairs() || terms.size() != starts.back()))
+        active[i] |= bit;
+    }
+    starts.push_back(terms.size());
+  }
+
+  void flush(DerivativeIndex index, int slices, const auto& sum) {
+    if (rows.empty()) return;
+    const DerivativeData data{items.data(),
+                              sites.data(),
+                              starts.data(),
+                              terms.data(),
+                              common.empty() ? nullptr : common.data(),
+                              active.data(),
+                              index};
+    sum(DerivativeBatch{data, int(items.size()), int(sites.size()),
+                        int(rows.size()), maxcolumns, slices, starts.size(),
+                        terms.size(), rows.data()});
+    items.clear();
+    sites.clear();
+    starts.clear();
+    terms.clear();
+    common.clear();
+    active.clear();
+    rows.clear();
+    maxcolumns = 0;
+  }
+};
+
+template <class Sum>
+void sumDeviceDerivatives(const PairGeometryArgs& g, int npts,
+                          std::span<const PDFDerivativeColumn> columns,
+                          PDFDerivativeIndex& index, const Sum& sum) {
+  const auto count = pairCount(g);
+  if (!count || !npts) return;
+  // A warp can visit a few sites directly. Spread larger sets over slices.
+  ColumnGroups groups(columns, std::clamp(g.cntsites / 256, 2, 8));
+  DerivativeIndex ranges{};
+  if (g.translations && !groups.local.empty()) {
+    index.update(g);
+    ranges = {index.first.data(), index.second.data(), index.reverse.data()};
+  }
+  // Up to 64 MiB of results and 192 MiB of partial rows, or one long row.
+  // Fix the partition even for a request of just one all-pairs column.
+  // Twelve quadratics and a peak per lane fit in 48 KiB per block.
+  constexpr int capacity = 12;
+  const int rowLimit = std::clamp((8 << 20) / npts, 1, 8192);
+  const int partialLimit = std::max(1, (24 << 20) / npts);
+  const int slices = int(std::min<long long>(
+    (count + 31) / 32, std::clamp(partialLimit / capacity, 1, 1024)));
+  FlatColumns batch;
+  auto append = [&](std::span<const int> sites, const Columns& list) {
+    const bool global = sites.empty();
+    const int nsites = global ? g.cntsites : int(sites.size());
+    const int limit =
+      global ? std::min({capacity, rowLimit, partialLimit / slices}) : rowLimit;
+    bool newItem = true;
+    for (const auto* c : list.items) {
+      // Bound metadata too, allowing at least one column of any size.
+      constexpr size_t maxEntries = 1 << 20;
+      if (!batch.rows.empty() &&
+          (int(batch.rows.size()) == limit ||
+           batch.terms.size() + c->terms.size() > maxEntries ||
+           batch.starts.size() + nsites + 1 > maxEntries)) {
+        batch.flush(ranges, global ? slices : 1, sum);
+        newItem = true;
+      }
+      if (newItem || batch.items.back().columns == capacity) {
+        batch.items.push_back({int(batch.rows.size()), 0,
+                               int(batch.sites.size()), int(sites.size()),
+                               batch.starts.size()});
+        batch.sites.insert(batch.sites.end(), sites.begin(), sites.end());
+        newItem = false;
+      }
+      batch.add(*c, sites, nsites);
+    }
+  };
+  for (const auto& [sites, list] : groups.local) append(sites, list);
+  batch.flush(ranges, 1, sum);
+  append({}, groups.global);
+  batch.flush({}, slices, sum);
+  groups.copyRepeats(npts);
+}
 
 ClusterPair pairSites(const PairGeometryArgs& g, long long k,
                       ClusterPair cluster) {
@@ -305,23 +464,11 @@ void sumDerivatives(const Args& a, int npts,
   const long long count = pairCount(a.g);
   if (!count || !npts) return;
   int workers = workerCount(count);
-  Columns global;
-  using SiteGroups = std::map<std::vector<int>, Columns>;
-  SiteGroups localGroups;
-  std::vector<std::pair<double*, double*>> repeats;
-  for (const auto& c : columns) {
-    std::vector<int> sites;
-    for (const auto& t : c.terms)
-      if (sites.empty() || sites.back() != t.site) sites.push_back(t.site);
-    const bool shared =
-      sites.size() > 1 && sites.size() * workers > size_t(a.g.cntsites);
-    double* row = shared || c.allPairs()
-                    ? global.add(c, sites.size(), a.g.cntsites)
-                    : localGroups[sites].add(c, sites.size());
-    if (row) repeats.emplace_back(c.row, row);
-  }
-  std::vector<const SiteGroups::value_type*> local;
-  for (const auto& group : localGroups) local.push_back(&group);
+  ColumnGroups columnsBySite(columns, std::max(1, a.g.cntsites / workers),
+                             a.g.cntsites);
+  auto& global = columnsBySite.global;
+  std::vector<const ColumnGroups::SiteGroups::value_type*> local;
+  for (const auto& group : columnsBySite.local) local.push_back(&group);
   if (a.g.translations && !local.empty()) index.update(a.g);
   if (global.items.empty()) workers = std::min(workers, int(local.size()));
   using PartialRows = std::vector<std::vector<double>>;
@@ -422,15 +569,23 @@ void sumDerivatives(const Args& a, int npts,
     runWorkers(n, [&](int worker) {
       for (size_t j = worker; j < global.items.size(); j += n) reduce(j);
     });
-  for (auto [to, from] : repeats) std::copy_n(from, npts, to);
+  columnsBySite.copyRepeats(npts);
 }
 
 }  // namespace
 
-void pdfDerivativeSum(const PDFPairSumArgs& a,
+void pdfDerivativeSum(PDFPairSumArgs& a,
                       std::span<const PDFDerivativeColumn> columns,
-                      PDFDerivativeIndex& index) {
-  const auto window = pairSumKernel(true).gaussianPolyWindow;
+                      PairSumState& state) {
+  const auto& kernel = pairSumKernel(a.mask != nullptr);
+  if (kernel.pdfDerivativeSum) {
+    a.workspace = state.workspaceFor(kernel);
+    sumDeviceDerivatives(
+      a.g, a.npts, columns, state.derivatives,
+      [&](const DerivativeBatch& batch) { kernel.pdfDerivativeSum(a, batch); });
+    return;
+  }
+  const auto window = kernel.gaussianPolyWindow;
   auto group = [&](DerivativeGroups& groups, const Pair& p, double width,
                    Tangents t) {
     if (width <= 0.0) return;
@@ -440,7 +595,7 @@ void pdfDerivativeSum(const PDFPairSumArgs& a,
   auto peak = [&](double* out, const DerivativeGroups::Group& g) {
     addGaussianPeak(a, window, out, g);
   };
-  sumDerivatives(a, a.npts, columns, index, group, peak);
+  sumDerivatives(a, a.npts, columns, state.derivatives, group, peak);
 }
 
 void debyeDerivativeSum(const DebyePairSumArgs& a,

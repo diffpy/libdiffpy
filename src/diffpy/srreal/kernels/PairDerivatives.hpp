@@ -26,21 +26,6 @@ namespace diffpy {
 namespace srreal {
 namespace kernels {
 
-struct WidthGradient;
-
-/// A site parameter and its rate of change with respect to a fit variable.
-struct PDFDerivativeTerm {
-  enum Kind { Uiso, Uij, Position, Occupancy } kind;
-  int site = -1;
-  double rate = 1.0;
-  /// Position axis, tensor index (xx, yy, zz, xy, xz, yz).
-  int component = 0;
-  /// Real-space scattering factor before multiplying by site occupancy.
-  double sf = 0.0;
-
-  bool operator==(const PDFDerivativeTerm&) const = default;
-};
-
 /// Contributions to one row of the derivative sum.
 struct PDFDerivativeColumn {
   std::vector<PDFDerivativeTerm> terms;
@@ -54,9 +39,9 @@ struct PDFDerivativeColumn {
 };
 
 struct PDFDerivativeIndex;
-void pdfDerivativeSum(const PDFPairSumArgs&,
-                      std::span<const PDFDerivativeColumn>,
-                      PDFDerivativeIndex&);
+struct PairSumState;
+void pdfDerivativeSum(PDFPairSumArgs&, std::span<const PDFDerivativeColumn>,
+                      PairSumState&);
 
 void debyeDerivativeSum(const DebyePairSumArgs&,
                         std::span<const PDFDerivativeColumn>,
@@ -84,57 +69,6 @@ inline R3::Vector msdGradient(const PairGeometryArgs& g, const PairDetail& p,
     rv += transverse(g.siteuij + 6LL * p.site0, p.msd0);
   if (g.anisotropy[p.site1]) rv += transverse(g.posuij + 6LL * p.pos1, p.msd1);
   return (2 / p.dist) * rv;
-}
-
-/// FWHM and its partial derivatives for one pair.
-struct WidthGradient {
-  double width;
-  double ddist = 0.0, dmsd = 0.0;
-  double ddelta1 = 0.0, ddelta2 = 0.0;
-  double dqbroad = 0.0, dqbroadsep = 0.0;
-  double dwidth = 0.0;
-};
-
-#ifdef __GNUC__
-[[gnu::always_inline]]
-#endif
-inline WidthGradient widthGradient(const PairWidthArgs& w, double dist,
-                                   double msd, bool moving = true,
-                                   bool widthParameters = true) {
-  // Keep the exact width used for grouping and windowing the value.
-  WidthGradient g{widthOf(w, dist, msd)};
-  if (w.kind == PairWidthArgs::Constant) {
-    g.dwidth = 1.0;
-    return g;
-  }
-  if (w.kind == PairWidthArgs::DebyeWaller) {
-    if (msd > 0.0) g.dmsd = 0.5 * g.width / msd;
-    return g;
-  }
-  const double corr = sharpeningRatio(dist, w.delta1, w.delta2, w.qbroad);
-  if (corr <= 0.0) return g;
-  // Only the separate broadening term survives at nonpositive msd.
-  const double qs = w.qbroadsep * dist;
-  g.ddist = 2 * qs * w.qbroadsep;
-  g.dqbroadsep = 2 * qs * dist;
-  if (msd <= 0.0) return g;
-
-  const double root = std::sqrt(corr);
-  const double dw = debyeWallerWidth(msd);
-  g.dmsd = 0.5 * root * dw / msd;
-  if (!moving && !widthParameters) return g;
-  const double dwdcorr = 0.5 * dw / root;
-  const double qr = w.qbroad * dist;
-  if (moving) {
-    const double dcorrddist =
-      (w.delta1 + 2 * w.delta2 / dist) / (dist * dist) + 2 * qr * w.qbroad;
-    g.ddist += dwdcorr * dcorrddist;
-  }
-  if (!widthParameters) return g;
-  g.ddelta1 = -dwdcorr / dist;
-  g.ddelta2 = g.ddelta1 / dist;
-  g.dqbroad = dwdcorr * 2 * qr * dist;
-  return g;
 }
 
 enum class LatticeParameter { A, B, C, Alpha, Beta, Gamma };

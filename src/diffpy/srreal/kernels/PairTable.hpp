@@ -272,6 +272,8 @@ struct PairSumState {
   /// Immutable source for checking derivatives after in-place edits.
   StructureAdapterConstPtr evaluated;
   PairSumWorkspace* workspaceFor(const CalculationKernel& kernel);
+  /// Inspect the current workspace without selecting a backend.
+  const PairSumWorkspace* workspace() const { return mworkspace.get(); }
 
  private:
   MakeWorkspace mfactory = nullptr;

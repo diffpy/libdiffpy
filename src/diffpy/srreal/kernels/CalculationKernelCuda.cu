@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -165,11 +166,31 @@ __device__ double samplePeak(double x, double dist, double fwhm,
   return amplitude * exp(-FOUR_LN2 * xrel * xrel) * (x / dist + 1.0);
 }
 
-enum { WARP = 32 };
+constexpr int WARP = 32;
 struct Peak {
   PeakWindow win;
   double dist, fwhm, amplitude, invdist, invwidth;
 };
+
+__device__ unsigned matchingPeaks(const Peak& pk) {
+  const unsigned valid = __ballot_sync(0xffffffffu, pk.fwhm > 0.);
+  const unsigned distMask =
+    __match_any_sync(0xffffffffu, __double_as_longlong(pk.dist));
+  const unsigned widthMask =
+    __match_any_sync(0xffffffffu, __double_as_longlong(pk.fwhm));
+  return valid & distMask & widthMask;
+}
+
+template <class Real>
+__device__ Real samplePeak(Real x, Real xr, const Peak& p) {
+  const Real correction = x * Real(p.invdist) + Real(1);
+  return Real(p.amplitude) * exp(-Real(FOUR_LN2) * xr * xr) * correction;
+}
+
+template <class Real>
+__device__ Real samplePeak(double x, const Peak& p) {
+  return samplePeak(Real(x), Real(x * p.invwidth), p);
+}
 
 /// Each warp groups bit-identical distances and widths, adds their weights
 /// in lane order, and accumulates the resulting peaks in its own output row.
@@ -196,12 +217,7 @@ __global__ void pdfPeaks(PairGeometryArgs g, PairWidthArgs w,
         scale = sfsite[p.site0] * sfsite[p.site1] * p.weight;
       }
     }
-    const unsigned valid = __ballot_sync(0xffffffffu, pk.fwhm > 0.);
-    const unsigned distMask =
-      __match_any_sync(0xffffffffu, __double_as_longlong(pk.dist));
-    const unsigned widthMask =
-      __match_any_sync(0xffffffffu, __double_as_longlong(pk.fwhm));
-    const unsigned same = valid & distMask & widthMask;
+    const unsigned same = matchingPeaks(pk);
     const bool leader = lane == __ffs(same) - 1;
     unsigned leaders = __ballot_sync(0xffffffffu, leader);
     weights[lane] = scale;
@@ -227,14 +243,388 @@ __global__ void pdfPeaks(PairGeometryArgs g, PairWidthArgs w,
           row[i] += samplePeak(x, p.dist, p.fwhm, p.amplitude);
         } else {
           using Real = std::conditional_t<Mixed, float, double>;
-          const Real xr = Real(x * p.invwidth);
-          const Real correction = Real(x) * Real(p.invdist) + Real(1);
-          row[i] +=
-            Real(p.amplitude) * exp(-Real(FOUR_LN2) * xr * xr) * correction;
+          row[i] += samplePeak<Real>(x, p);
         }
       }
     }
     __syncwarp();
+  }
+}
+
+// Pair derivatives ------------------------------------------------------------
+
+struct PairDetail : Pair {
+  int pos1;
+  double3 r;
+  double msd0, msd1;
+};
+
+__device__ double component(double3 u, int i) {
+  return i == 0 ? u.x : i == 1 ? u.y : u.z;
+}
+
+__device__ double tensorPartial(double3 u, int i, bool anisotropic) {
+  if (!anisotropic) return i == 0 ? 1.0 : 0.0;
+  if (i < 3) {
+    const double v = component(u, i);
+    return v * v;
+  }
+  return 2 * (i == 5 ? u.y : u.x) * (i == 3 ? u.y : u.z);
+}
+
+/// Transverse part of U*u for the derivative of the projected displacement.
+__device__ double3 transverse(const double* U, double3 u, double msd) {
+  return {U[0] * u.x + U[3] * u.y + U[4] * u.z - msd * u.x,
+          U[3] * u.x + U[1] * u.y + U[5] * u.z - msd * u.y,
+          U[4] * u.x + U[5] * u.y + U[2] * u.z - msd * u.z};
+}
+
+struct Gradients {
+  WidthGradient w;
+  double3 dist, width;
+};
+
+__device__ Gradients gradients(const PairGeometryArgs& g,
+                               const PairWidthArgs& w, const PairDetail& p,
+                               const DerivativeItem& item) {
+  const auto dw = widthGradient(w, p.dist, p.msd, item.moving, item.widths);
+  if (!item.moving && !item.tensors) return {dw, {}, {}};
+  const double3 u{p.r.x / p.dist, p.r.y / p.dist, p.r.z / p.dist};
+  if (!item.moving) return {dw, u, {}};
+  double3 v{dw.ddist * u.x, dw.ddist * u.y, dw.ddist * u.z};
+  if (dw.dmsd != 0 && (g.anisotropy[p.site0] || g.anisotropy[p.site1])) {
+    double3 a{}, b{};
+    if (g.anisotropy[p.site0])
+      a = transverse(g.siteuij + 6LL * p.site0, u, p.msd0);
+    if (g.anisotropy[p.site1])
+      b = transverse(g.posuij + 6LL * p.pos1, u, p.msd1);
+    const double f = 2 / p.dist;
+    v.x += dw.dmsd * (f * (a.x + b.x));
+    v.y += dw.dmsd * (f * (a.y + b.y));
+    v.z += dw.dmsd * (f * (a.z + b.z));
+  }
+  return {dw, u, v};
+}
+
+struct Tangent {
+  double dd, dw, da;
+};
+
+__device__ void addSiteTangents(Tangent& t, const PairGeometryArgs& g,
+                                const PairDetail& p, const Gradients& grad,
+                                const double* sfsite,
+                                const PDFDerivativeTerm* terms,
+                                const size_t* starts, int i) {
+  const int ends = 1 + (p.site0 == p.site1);
+  for (size_t k = starts[i]; k < starts[i + 1]; ++k) {
+    const auto& c = terms[k];
+    switch (c.kind) {
+      case PDFDerivativeTerm::Occupancy: {
+        const int other = p.site0 == c.site ? p.site1 : p.site0;
+        t.da += ends * c.rate * (c.sf * sfsite[other]);
+        break;
+      }
+      case PDFDerivativeTerm::Uiso:
+        t.dw += grad.w.dmsd * ends * c.rate;
+        break;
+      case PDFDerivativeTerm::Uij:
+        t.dw += grad.w.dmsd * ends * c.rate *
+                tensorPartial(grad.dist, c.component, g.anisotropy[c.site]);
+        break;
+      case PDFDerivativeTerm::Position: {
+        const int sign = (p.site1 == c.site) - (p.site0 == c.site);
+        t.dd += sign * c.rate * component(grad.dist, c.component);
+        t.dw += sign * c.rate * component(grad.width, c.component);
+        break;
+      }
+    }
+  }
+}
+
+__device__ double dot(double3 a, double3 b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+__device__ Tangent pairTangent(const PairGeometryArgs& g, const PairDetail& p,
+                               const Gradients& grad, const double* sfsite,
+                               const DerivativeData& data,
+                               const DerivativeItem& item, int j, int first,
+                               int second) {
+  Tangent t{};
+  if (data.common) {
+    const auto& c = data.common[j];
+    if (c.hasLattice) {
+      const double* m = c.lattice;
+      const auto r = p.r;
+      const double3 dr{r.x * m[0] + r.y * m[3] + r.z * m[6],
+                       r.x * m[1] + r.y * m[4] + r.z * m[7],
+                       r.x * m[2] + r.y * m[5] + r.z * m[8]};
+      t.dd = dot(grad.dist, dr);
+      t.dw = dot(grad.width, dr);
+    }
+    if (c.hasWidths) {
+      const auto& w = grad.w;
+      t.dw += c.delta1 * w.ddelta1 + c.delta2 * w.ddelta2 +
+              c.qbroad * w.dqbroad + c.qbroadsep * w.dqbroadsep +
+              c.width * w.dwidth;
+    }
+  }
+  const size_t n = item.sites ? item.sites : g.cntsites;
+  const auto* starts = data.starts + item.offset + j * (n + 1);
+  addSiteTangents(t, g, p, grad, sfsite, data.terms, starts, first);
+  if (second >= 0)
+    addSiteTangents(t, g, p, grad, sfsite, data.terms, starts, second);
+  return t;
+}
+
+/// One site's pairs, or the full list for a sliced item.
+struct PairRange {
+  int site;
+  long long count;
+  size_t left, right, split;
+};
+
+__device__ PairRange pairRange(const PairGeometryArgs& g, DerivativeIndex index,
+                               int site, long long count) {
+  if (site < 0) return {site, count, 0, 0, 0};
+  if (!g.translations) return {site, g.cntsites - 1, 0, 0, 0};
+  const size_t left = index.first[site], right = index.second[site];
+  const size_t split = index.first[site + 1] - left;
+  return {site, (long long)(split + index.second[site + 1] - right), left,
+          right, split};
+}
+
+/// Look up the columns of a sliced item before computing the geometry.
+__device__ unsigned pairColumns(const PairGeometryArgs& g,
+                                const DerivativeData& data, long long k,
+                                ClusterPair& cluster) {
+  if (g.translations)
+    return data.active[g.pairsite0[k]] | data.active[g.possite[g.pairpos[k]]];
+  cluster = ClusterPair::at(k);
+  return data.active[cluster.site0] | data.active[cluster.site1];
+}
+
+/// Return the indices for term lookup too. Visit internal pairs from their
+/// first end only, and count a self image at both ends in addSiteTangents.
+__device__ PairDetail itemPair(const PairGeometryArgs& g,
+                               const DerivativeData& data,
+                               const DerivativeItem& item, PairRange range,
+                               long long k, ClusterPair cluster, int& first,
+                               int& second) {
+  if (item.sites && g.translations) {
+    k = size_t(k) < range.split
+          ? range.left + k
+          : data.index.reverse[range.right + k - range.split];
+  } else if (item.sites) {
+    cluster = k < range.site ? ClusterPair{range.site, int(k)}
+                             : ClusterPair{int(k) + 1, range.site};
+  }
+  auto p = pairAt<PairDetail>(g, k, cluster);
+  if (!p.ok) return p;
+  if (!item.sites) {
+    first = p.site0;
+    second = p.site0 != p.site1 ? p.site1 : -1;
+  } else if (item.sites > 1 && p.site0 != p.site1) {
+    const int other = p.site0 == range.site ? p.site1 : p.site0;
+    for (int j = 0; j < item.sites; ++j) {
+      if (data.sites[item.firstSite + j] != other) continue;
+      if (p.site0 != range.site) p.ok = false;
+      second = j;
+      break;
+    }
+  }
+  return p;
+}
+
+// Peaks of the PDF derivatives ------------------------------------------------
+
+// The leader reuses the same storage after merging in double precision.
+union Quadratic {
+  struct {
+    double c0, c1, c2;
+  } full;
+  struct {
+    float c0, c1, c2;
+  } single;
+
+  __device__ void toFloat() {
+    single = {float(full.c0), float(full.c1), float(full.c2)};
+  }
+
+  template <class Real>
+  __device__ auto get() const {
+    if constexpr (std::is_same_v<Real, float>)
+      return single;
+    else
+      return full;
+  }
+};
+
+__device__ unsigned peakCoefficients(
+  const PairGeometryArgs& g, const PairWidthArgs& w, const PairDetail& p,
+  const double* sfsite, const DerivativeData& data, const DerivativeItem& item,
+  int first, int second, unsigned columns, Peak& pk, Quadratic* poly) {
+  pk.dist = p.dist;
+  if (!columns) {
+    pk.fwhm = widthOf(w, p.dist, p.msd);
+    return 0;
+  }
+  const auto grad = gradients(g, w, p, item);
+  pk.fwhm = grad.w.width;
+  if (!(pk.fwhm > 0.)) return 0;
+  const double scale = sfsite[p.site0] * sfsite[p.site1] * p.weight;
+  const double b2 = 2 * FOUR_LN2 / (pk.fwhm * pk.fwhm);
+  const double invdist = 1.0 / pk.dist, invwidth = 1.0 / pk.fwhm;
+  unsigned active = 0;
+  for (; columns; columns &= columns - 1) {
+    const int j = __ffs(columns) - 1;
+    const auto t =
+      pairTangent(g, p, grad, sfsite, data, item, j, first, second);
+    const double sd = scale * t.dd, sw = scale * t.dw;
+    if (sd == 0 && sw == 0 && t.da == 0) continue;
+    poly[j * THREADS].full = {p.weight * t.da - sd * invdist - sw * invwidth,
+                              b2 * sd, b2 * sw * invwidth};
+    active |= 1u << j;
+  }
+  return active;
+}
+
+template <class Real>
+__device__ void addSample(double* rows, int npts, int i, Real x, Real peak,
+                          const Quadratic* poly, unsigned active) {
+  for (; active; active &= active - 1) {
+    const int j = __ffs(active) - 1;
+    const auto c = poly[j * THREADS].get<Real>();
+    const Real y = c.c0 + x * (c.c1 + x * c.c2);
+    rows[size_t(j) * npts + i] += peak * y;
+  }
+}
+
+// The Q filter can magnify rounding errors in a poorly resolved width
+// derivative. Use the same precision for its coefficients and samples.
+template <bool Mixed>
+__device__ bool narrowPeak(const Peak& p, double step) {
+  return p.win.last - p.win.first <= 2 || (Mixed && p.fwhm <= 3 * step);
+}
+
+template <bool Mixed>
+__device__ void addDerivativePeak(double* rows, const PeakGrid& grid,
+                                  const Peak& p, int lane,
+                                  const Quadratic* poly, unsigned active) {
+  const int offset = (lane - p.win.first) & (WARP - 1);
+  const long long first = (long long)p.win.first + offset;
+  if (first >= p.win.last) return;
+  const bool narrow = narrowPeak<Mixed>(p, grid.rstep);
+  if (Mixed && !narrow) {
+    const double x0 = p.win.x(int(first), grid.rstep);
+    const double step = WARP * grid.rstep;
+    double xr = x0 * p.invwidth;
+    const double dr = step * p.invwidth;
+    // Step only the double argument. Rebuild x to avoid drift in float.
+    int n = 0;
+    for (long long i = first; i < p.win.last; i += WARP, ++n, xr += dr) {
+      const float x = float(x0) + float(n) * float(step);
+      addSample(rows, grid.npts, i, x, samplePeak(x, float(xr), p), poly,
+                active);
+    }
+  } else {
+    for (long long i = first; i < p.win.last; i += WARP) {
+      const double x = p.win.x(int(i), grid.rstep);
+      const double y = narrow ? samplePeak(x, p.dist, p.fwhm, p.amplitude)
+                              : samplePeak<double>(x, p);
+      addSample(rows, grid.npts, i, x, y, poly, active);
+    }
+  }
+}
+
+/// Each lane supplies one pair. Sum identical peaks in lane order, then
+/// share each Gaussian sample across all the columns of the warp.
+template <bool Mixed>
+__global__ void pdfDerivativePeaks(PairGeometryArgs g, PairWidthArgs w,
+                                   const double* sfsite, PeakGrid grid,
+                                   long long count, DerivativeData data,
+                                   int warps, double* rows) {
+  __shared__ Peak peaks[THREADS];
+  __shared__ unsigned masks[THREADS];
+  extern __shared__ Quadratic coefficients[];
+  const int warp = (blockIdx.x * THREADS + threadIdx.x) / WARP;
+  if (warp >= warps) return;
+  const int lane = threadIdx.x % WARP;
+  const int base = threadIdx.x - lane;
+  const bool global = data.common != nullptr;
+  const auto item = data.items[global ? 0 : warp];
+  const int slice = global ? warp : 0;
+  rows += size_t(item.row + slice * item.columns) * grid.npts;
+  const long long stride = (global ? warps : 1) * WARP;
+  for (int s = 0; s < (global ? 1 : item.sites); ++s) {
+    const int site = global ? -1 : data.sites[item.firstSite + s];
+    const auto range = pairRange(g, data.index, site, count);
+    for (long long begin = slice * WARP; begin < range.count; begin += stride) {
+      Peak pk{};
+      unsigned active = 0;
+      const long long pair = begin + lane;
+      bool visit = pair < range.count;
+      ClusterPair cluster{};
+      unsigned columns = (1u << item.columns) - 1;
+      if (global) {
+        columns = visit ? pairColumns(g, data, pair, cluster) : 0;
+        const unsigned used = __ballot_sync(0xffffffffu, columns);
+        if (!used) continue;
+        // An unused lane can lead a matching peak and move it ahead of
+        // another peak. This needs at least two later contributing lanes.
+        visit = columns || __popc(used >> lane) > 1;
+      }
+      if (visit) {
+        int first = s, second = -1;
+        const auto p =
+          itemPair(g, data, item, range, pair, cluster, first, second);
+        if (p.ok)
+          active = peakCoefficients(g, w, p, sfsite, data, item, first, second,
+                                    columns, pk, coefficients + threadIdx.x);
+      }
+      masks[threadIdx.x] = active;
+      const unsigned same = matchingPeaks(pk);
+      const bool leader = lane == __ffs(same) - 1;
+      __syncwarp();
+      if (leader) {
+        // A leader may have no terms in a column that a later pair uses.
+        for (unsigned others = same & (same - 1); others;
+             others &= others - 1) {
+          const int other = base + __ffs(others) - 1;
+          for (unsigned bits = masks[other]; bits; bits &= bits - 1) {
+            const int j = __ffs(bits) - 1;
+            auto& c = coefficients[threadIdx.x + j * THREADS].full;
+            const auto v = coefficients[other + j * THREADS].full;
+            if (active & (1u << j)) {
+              c.c0 += v.c0;
+              c.c1 += v.c1;
+              c.c2 += v.c2;
+            } else
+              c = v;
+          }
+          active |= masks[other];
+        }
+      }
+      if (leader && active) {
+        pk.win = peakWindow(grid, pk.dist, pk.fwhm);
+        pk.invdist = 1.0 / pk.dist;
+        pk.invwidth = 1.0 / pk.fwhm;
+        pk.amplitude = grid.height / pk.fwhm;
+        if (Mixed && !narrowPeak<Mixed>(pk, grid.rstep))
+          for (unsigned bits = active; bits; bits &= bits - 1)
+            coefficients[threadIdx.x + (__ffs(bits) - 1) * THREADS].toFloat();
+        peaks[threadIdx.x] = pk;
+        masks[threadIdx.x] = active;
+      }
+      unsigned leaders = __ballot_sync(0xffffffffu, leader && active);
+      __syncwarp();
+      for (; leaders; leaders &= leaders - 1) {
+        const int k = base + __ffs(leaders) - 1;
+        addDerivativePeak<Mixed>(rows, grid, peaks[k], lane, coefficients + k,
+                                 masks[k]);
+      }
+      __syncwarp();
+    }
   }
 }
 
@@ -389,7 +779,7 @@ int blocksFor(long long n) { return (int)((n + THREADS - 1) / THREADS); }
 
 // Sums ------------------------------------------------------------------------
 
-/// What the kernels keep on the device between the sums of a calculator.
+/// Workspace kept between the sums of a calculator.
 struct DeviceState : PairSumWorkspace {
   const int device = currentDevice();
   bool isCurrentDevice() const override { return device == currentDevice(); }
@@ -410,6 +800,17 @@ struct DeviceState : PairSumWorkspace {
   const int* listowner = nullptr;
   int listversion = -1;
   long long listsize = -1;
+  // derivative columns and the index of the current pair list
+  Buffer<DerivativeItem> items;
+  Buffer<DerivativeCommon> common;
+  Buffer<PDFDerivativeTerm> terms;
+  Buffer<int> sites;
+  Buffer<unsigned> active;
+  Buffer<size_t> starts, first, second, reverse;
+  bool indexed = false;
+  // host storage for one batch of derivative rows
+  std::unique_ptr<double[]> result;
+  int resultSize = 0;
   // peaks
   Buffer<double> sfsite;
   Buffer<double> total;
@@ -443,6 +844,8 @@ struct DeviceState : PairSumWorkspace {
                       (listversion == v.pairversion) &&
                       (listsize == v.cntpairs);
     if (!same) {
+      listversion = -1;
+      indexed = false;
       pairsite0.upload(v.pairsite0, v.cntpairs);
       pairpos.upload(v.pairpos, v.cntpairs);
       pairtrans.upload(v.pairtrans, v.cntpairs);
@@ -454,6 +857,27 @@ struct DeviceState : PairSumWorkspace {
     g.pairpos = pairpos.get();
     g.pairtrans = pairtrans.get();
     return v.cntpairs;
+  }
+
+  DerivativeData upload(const DerivativeBatch& batch, int nsites) {
+    const auto& d = batch.data;
+    DerivativeIndex index{};
+    if (d.index.first && !d.common) {
+      if (!indexed) {
+        first.upload(d.index.first, size_t(nsites) + 1);
+        second.upload(d.index.second, size_t(nsites) + 1);
+        reverse.upload(d.index.reverse, d.index.second[nsites]);
+        indexed = true;
+      }
+      index = {first.get(), second.get(), reverse.get()};
+    }
+    return {items.upload(d.items, batch.nitems),
+            sites.upload(d.sites, batch.nsites),
+            starts.upload(d.starts, batch.nstarts),
+            terms.upload(d.terms, batch.nterms),
+            d.common ? common.upload(d.common, batch.nrows) : nullptr,
+            d.common ? active.upload(d.active, nsites) : nullptr,
+            index};
   }
 };
 
@@ -484,6 +908,47 @@ void addPDFPairs(const PDFPairSumArgs& job) {
                   [](double x) { return !std::isfinite(x); }))
     throw std::runtime_error("nonfinite PDF sum on the CUDA device");
   for (int i = 0; i < job.npts; ++i) job.out[i] += result[i];
+}
+
+template <bool Mixed>
+void addPDFDerivatives(const PDFPairSumArgs& job,
+                       const DerivativeBatch& batch) {
+  auto& m = static_cast<DeviceState&>(*job.workspace);
+  PairGeometryArgs g;
+  const long long count = m.upload(job.g, g);
+  const double* sfsite = m.sfsite.upload(job.sfsite, g.cntsites);
+  const PeakGrid grid = {job.npts,   job.rlosteps, job.rstep,
+                         job.height, job.cropped,  job.halfboundrel};
+  const auto data = m.upload(batch, g.cntsites);
+  const int span = batch.nrows * job.npts;
+  double* total = m.total.zero(span);
+  double* rows =
+    batch.slices == 1 ? total : m.partial.zero(size_t(batch.slices) * span);
+  const int warps = batch.nitems * batch.slices;
+  const size_t shared = batch.maxcolumns * THREADS * sizeof(Quadratic);
+  pdfDerivativePeaks<Mixed><<<blocksFor(warps * WARP), THREADS, shared>>>(
+    g, job.w, sfsite, grid, count, data, warps, rows);
+  check(cudaGetLastError(), "the start of a PDF derivative kernel");
+  if (batch.slices > 1) {
+    finishRows<<<blocksFor(span), THREADS>>>(rows, batch.slices, span, total);
+    check(cudaGetLastError(), "the reduction of the PDF derivatives");
+  }
+  if (span > m.resultSize) {
+    m.result.reset(new double[span]);
+    m.resultSize = span;
+  }
+  m.total.download(m.result.get(), span);
+  bool finite = true;
+  for (int j = 0; j < batch.nrows; ++j) {
+    const double* src = m.result.get() + j * job.npts;
+    double* dst = batch.rows[j];
+    for (int i = 0; i < job.npts; ++i) {
+      finite &= std::isfinite(src[i]);
+      dst[i] = src[i];
+    }
+  }
+  if (!finite)
+    throw std::runtime_error("nonfinite PDF derivative sum on the CUDA device");
 }
 
 template <class Real>
@@ -564,6 +1029,16 @@ PairSumStats cudaPDFPairSum(const PDFPairSumArgs& a) {
 PairSumStats cudaPDFPairSumMixed(const PDFPairSumArgs& a) {
   addPDFPairs<true>(a);
   return {};
+}
+
+void cudaPDFDerivativeSum(const PDFPairSumArgs& a,
+                          const DerivativeBatch& batch) {
+  addPDFDerivatives<false>(a, batch);
+}
+
+void cudaPDFDerivativeSumMixed(const PDFPairSumArgs& a,
+                               const DerivativeBatch& batch) {
+  addPDFDerivatives<true>(a, batch);
 }
 
 PairSumStats cudaDebyePairSum(const DebyePairSumArgs& a) {

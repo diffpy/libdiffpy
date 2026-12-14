@@ -58,7 +58,7 @@ endif()
 # Numerical checks must recognize NaN and infinity even in Release builds.
 set_property(
   SOURCE TestCalculationKernel.cpp TestPDFDerivatives.cpp
-         TestDebyePDFDerivatives.cpp test_helpers.cpp
+         TestPDFDerivativesCuda.cpp TestDebyePDFDerivatives.cpp test_helpers.cpp
   APPEND PROPERTY COMPILE_OPTIONS "${_test_math_options}")
 target_include_directories(alltests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(alltests PRIVATE

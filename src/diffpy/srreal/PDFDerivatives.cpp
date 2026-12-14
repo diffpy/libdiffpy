@@ -310,7 +310,7 @@ void PDFDerivatives<Calculator>::sumPairs(vector<QuantityType>& rv) {
   } else {
     args.g =
       state.table.geometryArgs(structure, calc.rcalclo(), calc.rcalchi());
-    kernels::pdfDerivativeSum(args, pairColumns, state.derivatives);
+    kernels::pdfDerivativeSum(args, pairColumns, state);
   }
 }
 

@@ -214,6 +214,64 @@ struct DebyePairSumArgs : PairSumArgs {
   double prec;
 };
 
+/// A site parameter and its rate of change with respect to a fit variable.
+struct PDFDerivativeTerm {
+  enum Kind { Uiso, Uij, Position, Occupancy } kind;
+  int site = -1;
+  double rate = 1.0;
+  /// Position axis, tensor index (xx, yy, zz, xy, xz, yz).
+  int component = 0;
+  /// Real-space scattering factor before multiplying by site occupancy.
+  double sf = 0.0;
+
+  bool operator==(const PDFDerivativeTerm& t) const {
+    return kind == t.kind && site == t.site && component == t.component &&
+           rate == t.rate && sf == t.sf;
+  }
+};
+
+using DerivativeOffset = decltype(sizeof(0));
+
+/// Pair ranges of the two ends in a periodic list.
+struct DerivativeIndex {
+  const DerivativeOffset *first, *second, *reverse;
+};
+
+/// A warp owns these consecutive columns. With no sites it owns one
+/// slice of the full pair list and uses structure indices directly.
+struct DerivativeItem {
+  int row, columns, firstSite, sites;
+  DerivativeOffset offset;
+  bool moving = false, tensors = false, widths = false;
+};
+
+/// Changes common to all pairs of a column, in addition to its site terms.
+struct DerivativeCommon {
+  double lattice[9];
+  double delta1, delta2, qbroad, qbroadsep, width;
+  bool hasLattice, hasWidths;
+};
+
+struct DerivativeData {
+  const DerivativeItem* items;
+  const int* sites;
+  /// At each item's offset, one array of term starts per column, with
+  /// one entry per site and a final end offset.
+  const DerivativeOffset* starts;
+  const PDFDerivativeTerm* terms;
+  const DerivativeCommon* common;
+  /// For a sliced item, the columns affected by each site.
+  const unsigned* active;
+  DerivativeIndex index;
+};
+
+struct DerivativeBatch {
+  DerivativeData data;
+  int nitems, nsites, nrows, maxcolumns, slices;
+  DerivativeOffset nstarts, nterms;
+  double* const* rows;
+};
+
 using GaussianWindow = void (*)(const GaussianWindowArgs&);
 using GaussianPolyWindow = void (*)(const GaussianPolyWindowArgs&);
 using DebyeSum = void (*)(const DebyeSumArgs&);
@@ -233,6 +291,8 @@ struct CalculationKernel {
   PairSumStats (*debyePairSum)(const DebyePairSumArgs&);
   MakeWorkspace makeWorkspace;
   bool onDevice = false;
+  void (*pdfDerivativeSum)(const PDFPairSumArgs&,
+                           const DerivativeBatch&) = nullptr;
 };
 
 /// The active kernel, exported for the unit tests.
@@ -280,6 +340,8 @@ PairSumStats cudaPDFPairSum(const PDFPairSumArgs&);
 PairSumStats cudaPDFPairSumMixed(const PDFPairSumArgs&);
 PairSumStats cudaDebyePairSum(const DebyePairSumArgs&);
 PairSumStats cudaDebyePairSumMixed(const DebyePairSumArgs&);
+void cudaPDFDerivativeSum(const PDFPairSumArgs&, const DerivativeBatch&);
+void cudaPDFDerivativeSumMixed(const PDFPairSumArgs&, const DerivativeBatch&);
 PairSumWorkspace* makeCudaWorkspace();
 
 }  // namespace kernels
