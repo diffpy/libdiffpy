@@ -376,7 +376,11 @@ template <class Calculator>
 void PDFDerivatives<Calculator>::finishPairs(
   vector<QuantityType>& rv, const QuantityType& grid,
   const QuantityType& factors) const {
-  const int workers = min(int(pairColumns.size()),
+  // Starting a worker for a few short rows can cost more than the transforms.
+  constexpr size_t pointsPerWorker = 16384;
+  const auto n =
+    max<size_t>(1, pairColumns.size() * grid.size() / pointsPerWorker);
+  const int workers = min(int(min(n, pairColumns.size())),
                           kernels::workerCount(kernels::pairCount(args.g)));
   kernels::runWorkers(workers, [&](int worker) {
     for (size_t i = worker; i < pairColumns.size(); i += workers) {
