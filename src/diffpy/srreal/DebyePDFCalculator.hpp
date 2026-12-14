@@ -74,19 +74,21 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
   QuantityType getRDF() const;
   QuantityType getRDFperR() const;
 
-  /// Whether an analytic derivative is available for the last eval().
+  /// Whether an analytic derivative of getPDF() is available.
   bool hasPDFDerivative(const PDFParameter&) const noexcept;
   /// Derivatives of getPDF() on getRgrid(), one row per requested parameter
   /// in order, including repeats. See PDFCalculator::getPDFDerivatives for
-  /// the names, site indices, displacement and symmetry rules. Requires a
-  /// current, unpartitioned eval() with the built-in DebyePDFCalculator, a
-  /// supported structure adapter and a Jeong, Debye-Waller or constant width
-  /// model. There is no peak profile or baseline constraint.
+  /// the names, site indices, envelope, displacement and symmetry rules.
+  /// Envelope parameters need only the corresponding built-in envelope.
+  /// Other parameters require a current, unpartitioned eval() with the
+  /// built-in DebyePDFCalculator, a supported structure adapter and a Jeong,
+  /// Debye-Waller or constant width model. There is no peak profile or
+  /// baseline constraint.
   ///
   /// The Q grid, each pair's precision cutoff index and the pair range
   /// stay fixed at evaluation. After setRstep() the derivatives use the
-  /// new r-grid without another eval(). Re-evaluate after editing the
-  /// structure or changing the evaluator or partition.
+  /// new r-grid without another eval(). For pair derivatives, re-evaluate
+  /// after editing the structure or changing the evaluator or partition.
   /// Leaves the value and evaluator unchanged. Throws std::invalid_argument
   /// naming the parameter and reason if any derivative is unavailable.
   std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);

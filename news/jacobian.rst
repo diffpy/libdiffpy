@@ -1,12 +1,13 @@
 **Added:**
 
-* After calling ``eval()``, use ``PDFCalculator::getPDFDerivatives`` to
-  compute analytic derivatives of ``getPDF()`` on the same r-grid.
-  Re-evaluate after editing the structure, switching evaluators or
-  changing the parallel partition. Specify each ``PDFParameter`` by name
-  and, for site parameters, a zero-based site index. Leave the index at ``-1``
-  for width and lattice parameters.
+* Use ``PDFCalculator::getPDFDerivatives`` to compute analytic derivatives
+  of ``getPDF()`` on the same r-grid. Specify each ``PDFParameter`` by name
+  and, for site parameters, a zero-based site index. Leave the index at
+  ``-1`` for envelope, width and lattice parameters.
 
+  * ``scale``, ``qdamp`` and ``spdiameter`` require only the corresponding
+    built-in envelope (``scale``, ``qresolution`` or ``sphericalshape``).
+    These derivatives are available even before calling ``eval()``.
   * The Jeong model supports ``delta1``, ``delta2``, ``qbroad`` and
     ``qbroad_seperable``. The constant model supports ``width``.
   * Atomic and periodic structures support Cartesian positions ``x``, ``y``,
@@ -24,8 +25,11 @@
     Lattice derivatives require the built-in implementation of a baseline
     named ``linear``.
 
-  The ``nosymmetry`` wrapper disables symmetry expansion and retains the
-  source lattice. The ``nometa`` wrapper preserves parameter availability.
+  For width, site and lattice parameters, call ``eval()`` first and
+  re-evaluate after editing the structure, switching evaluators or changing
+  the parallel partition. The ``nosymmetry`` wrapper disables symmetry
+  expansion and retains the source lattice. The ``nometa`` wrapper preserves
+  parameter availability.
   Use ``PDFCalculator::hasPDFDerivative`` to check whether a parameter is
   available for the current calculation.
 

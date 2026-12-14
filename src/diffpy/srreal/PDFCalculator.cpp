@@ -147,10 +147,15 @@ QuantityType PDFCalculator::getF() const {
 }
 
 QuantityType PDFCalculator::getExtendedPDF() const {
-  QuantityType rgrid_ext = this->getExtendedRgrid();
+  const auto grid = this->getExtendedRgrid();
+  return this->applyEnvelopes(grid, this->pdfBeforeEnvelopes(grid));
+}
+
+QuantityType PDFCalculator::pdfBeforeEnvelopes(
+  const QuantityType& rgrid_ext) const {
   auto pdf = withBaseline(
     rgrid_ext, this->extendedRDFperR(this->value(), rgrid_ext), *mbaseline);
-  return this->applyEnvelopes(rgrid_ext, this->filterQRange(std::move(pdf)));
+  return this->filterQRange(std::move(pdf));
 }
 
 QuantityType PDFCalculator::filterQRange(QuantityType pdf) const {

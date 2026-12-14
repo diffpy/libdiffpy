@@ -267,6 +267,21 @@ TEST_CASE("TestDebyePDFDerivatives::test_unavailable",
   checkUnavailable(adapter, p, "unsupported structure adapter");
 }
 
+TEST_CASE("TestDebyePDFDerivatives::test_envelope_derivatives",
+          "[DebyePDFDerivatives]") {
+  checkEnvelopeDerivatives<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_mixed_envelopes",
+          "[DebyePDFDerivatives]") {
+  checkMixedEnvelopes<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_envelope_availability",
+          "[DebyePDFDerivatives]") {
+  checkEnvelopeAvailability<DebyePDFCalculator>();
+}
+
 TEST_CASE("TestDebyePDFDerivatives::test_empty", "[DebyePDFDerivatives]") {
   DebyePDFCalculator calc;
   setupJeong(calc);

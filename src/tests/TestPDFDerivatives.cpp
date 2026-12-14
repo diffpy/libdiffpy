@@ -603,6 +603,19 @@ TEST_CASE("TestPDFDerivatives::test_unavailable", "[PDFDerivatives]") {
   checkUnavailable(adapter, p, "unsupported structure adapter");
 }
 
+TEST_CASE("TestPDFDerivatives::test_envelope_derivatives", "[PDFDerivatives]") {
+  checkEnvelopeDerivatives<PDFCalculator>();
+}
+
+TEST_CASE("TestPDFDerivatives::test_mixed_envelopes", "[PDFDerivatives]") {
+  checkMixedEnvelopes<PDFCalculator>();
+}
+
+TEST_CASE("TestPDFDerivatives::test_envelope_availability",
+          "[PDFDerivatives]") {
+  checkEnvelopeAvailability<PDFCalculator>();
+}
+
 TEST_CASE("TestPDFDerivatives::test_empty", "[PDFDerivatives]") {
   PDFCalculator calc;
   setupJeong(calc);

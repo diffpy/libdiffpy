@@ -27,7 +27,11 @@
 #include <thread>
 #include <vector>
 
+#include <catch2/matchers/catch_matchers_exception.hpp>
+
 #include <diffpy/srreal/DebyePDFCalculator.hpp>
+#include <diffpy/srreal/GaussianProfile.hpp>
+#include <diffpy/srreal/JeongPeakWidth.hpp>
 #include <diffpy/srreal/PDFCalculator.hpp>
 #include <diffpy/srreal/ScaleEnvelope.hpp>
 
@@ -492,6 +496,190 @@ struct CallerEnvelope : ScaleEnvelope {
     return ScaleEnvelope::operator()(r);
   }
 };
+
+inline const Parameters ENVELOPES = {{"scale"}, {"qdamp"}, {"spdiameter"}};
+
+inline void setupEnvelopes(auto& calc) {
+  setupJeong(calc);
+  calc.setRmin(2.45);
+  calc.setQmin(1.2);
+  calc.setQmax(23);
+  calc.addEnvelopeByType("sphericalshape");
+  calc.setDoubleAttr("scale", 1.7);
+  calc.setDoubleAttr("qdamp", 0.07);
+  // Between grid points so neither perturbation crosses the cutoff.
+  calc.setDoubleAttr("spdiameter", 6.375);
+}
+
+// Perturb only the final factors of the same value, without calling eval().
+inline void checkEnvelopeFD(auto& calc) {
+  for (const auto& p : ENVELOPES) REQUIRE(calc.hasPDFDerivative(p));
+  const auto rows = calc.getPDFDerivatives(ENVELOPES);
+  REQUIRE(rows.size() == ENVELOPES.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& name = ENVELOPES[i].name;
+    const double x = calc.getDoubleAttr(name);
+    const double h = 1e-5 * x;
+    calc.setDoubleAttr(name, x + h);
+    auto fd = calc.getPDF();
+    calc.setDoubleAttr(name, x - h);
+    const auto minus = calc.getPDF();
+    calc.setDoubleAttr(name, x);
+    REQUIRE(fd.size() == minus.size());
+    for (size_t j = 0; j < fd.size(); ++j) fd[j] = (fd[j] - minus[j]) / (2 * h);
+    INFO("Max absolute error " << maxRelativeError(rows[i], fd, 1.0));
+    checkFD(name, rows[i], fd);
+  }
+}
+
+template <class Calculator>
+void checkEnvelopeDerivatives() {
+  Calculator calc;
+  setupEnvelopes(calc);
+  calc.eval(mixedSites());
+  checkEnvelopeFD(calc);
+  const auto grid = calc.getRgrid();
+  const auto pdf = calc.getPDF();
+  const auto scale = calc.getDoubleAttr("scale");
+  auto scaled = calc.getPDFDerivatives({{"scale"}}).at(0);
+  for (double& v : scaled) v *= scale;
+  CHECK(maxRelativeError(scaled, pdf) <= 1e-15);
+
+  const QuantityType zero(grid.size(), 0.0);
+  calc.setDoubleAttr("scale", 0.0);
+  const auto rows = calc.getPDFDerivatives(ENVELOPES);
+  CHECK(rows.at(1) == zero);
+  CHECK(rows.at(2) == zero);
+  calc.setDoubleAttr("scale", 1.0);
+  CHECK(sameBits(rows.at(0), calc.getPDF()));
+
+  const auto middle = grid.size() / 2;
+  calc.setDoubleAttr("spdiameter", grid.at(middle));
+  const auto shape = calc.getPDFDerivatives({{"spdiameter"}}).at(0);
+  REQUIRE(shape.size() == grid.size());
+  CHECK(std::ranges::all_of(shape.begin() + middle, shape.end(),
+                            [](double x) { return x == 0.0; }));
+  for (const auto& name : {"qdamp", "spdiameter"}) {
+    for (double x : {0.0, -0.1}) {
+      calc.setDoubleAttr(name, x);
+      CHECK(calc.getPDFDerivatives({{name}}).at(0) == zero);
+    }
+  }
+}
+
+template <class Calculator>
+void checkMixedEnvelopes() {
+  struct Extra : CallerEnvelope {
+    const std::string& type() const override {
+      static const std::string name = "test";
+      return name;
+    }
+  };
+  Calculator calc;
+  setupEnvelopes(calc);
+  calc.eval(largeCell());
+  const Parameters params = {{"qdamp"},      {"x", 0},   {"scale"}, {"a"},
+                             {"spdiameter"}, {"delta2"}, {"qdamp"}};
+  const auto plain = calc.getPDFDerivatives(params);
+  const auto extra = std::make_shared<Extra>();
+  extra->setScale(0.73);
+  calc.addEnvelope(extra);
+  const auto value = calc.value(), pdf = calc.getPDF();
+  const auto evaluator = calc.getEvaluatorTypeUsed();
+  extra->calls = 0;
+  const auto rows = calc.getPDFDerivatives(params);
+  if constexpr (requires { calc.getExtendedRgrid(); })
+    CHECK(extra->calls == calc.getExtendedRgrid().size());
+  else
+    CHECK(extra->calls == calc.getRgrid().size());
+  REQUIRE(rows.size() == params.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    INFO(params[i].name);
+    CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
+    auto expected = plain.at(i);
+    for (double& v : expected) v *= extra->getScale();
+    CHECK(maxRelativeError(rows[i], expected) <= 1e-15);
+  }
+  CHECK(sameBits(calc.value(), value));
+  CHECK(sameBits(calc.getPDF(), pdf));
+  CHECK(calc.getEvaluatorTypeUsed() == evaluator);
+}
+
+template <class Calculator>
+void checkEnvelopeAvailability() {
+  Calculator calc;
+  calc.addEnvelopeByType("sphericalshape");
+  for (const auto& p : ENVELOPES) CHECK(calc.hasPDFDerivative(p));
+  const QuantityType zero(calc.getPDF().size(), 0.0);
+  CHECK(calc.getPDFDerivatives(ENVELOPES) == Rows(ENVELOPES.size(), zero));
+  CHECK(calc.getEvaluatorTypeUsed() == NONE);
+
+  const auto s = mixedSites();
+  auto check = [](Calculator& c, const std::string& reason) {
+    INFO(reason);
+    checkEnvelopeFD(c);
+    checkUnavailable(c, {"delta1"}, reason);
+    const auto message =
+      Catch::Matchers::Message("PDF derivative 'delta1': " + reason);
+    CHECK_THROWS_MATCHES(
+      c.getPDFDerivatives({{"scale"}, {"delta1"}, {"qdamp"}}),
+      std::invalid_argument, message);
+    CHECK_THROWS_MATCHES(c.getPDFDerivatives({{"delta1"}, {"scale"}}),
+                         std::invalid_argument, message);
+  };
+  setupEnvelopes(calc);
+  calc.eval(s);
+  s->at(0).xyz_cartn[0] += 0.01;
+  check(calc, "call eval() after modifying the structure");
+  calc.setDoubleAttr("delta1", 0.4);
+  check(calc, "call eval() with the current configuration first");
+  calc.setupParallelRun(0, 2);
+  calc.eval(s);
+  check(calc, "partitioned parallel evaluation");
+
+  PairByPair<Calculator> derived;
+  setupEnvelopes(derived);
+  derived.eval(s);
+  if constexpr (requires { derived.getExtendedRgrid(); }) {
+    check(derived, "derived PDFCalculator");
+    struct CustomProfile : GaussianProfile {};
+    Calculator profile;
+    setupEnvelopes(profile);
+    profile.setPeakProfile(std::make_shared<CustomProfile>());
+    profile.eval(s);
+    check(profile, "unsupported peak profile");
+  } else {
+    check(derived, "derived DebyePDFCalculator");
+  }
+  struct CustomWidth : JeongPeakWidth {};
+  Calculator width;
+  setupEnvelopes(width);
+  width.setPeakWidthModel(std::make_shared<CustomWidth>());
+  width.eval(s);
+  check(width, "unsupported peak width model");
+
+  struct CustomAdapter : AtomicStructureAdapter {};
+  auto cluster = std::make_shared<CustomAdapter>();
+  cluster->assign(s->begin(), s->end());
+  Calculator adapter;
+  setupEnvelopes(adapter);
+  adapter.eval(cluster);
+  check(adapter, "unsupported structure adapter");
+
+  // A missing envelope takes precedence over the later partition error.
+  calc.popEnvelopeByType("scale");
+  checkUnavailable(calc, {"scale"}, "no such envelope in use");
+  CHECK_THROWS_MATCHES(
+    calc.getPDFDerivatives({{"qdamp"}, {"scale"}, {"delta1"}}),
+    std::invalid_argument,
+    Catch::Matchers::Message(
+      "PDF derivative 'scale': no such envelope in use"));
+  calc.addEnvelope(std::make_shared<CallerEnvelope>());
+  checkUnavailable(calc, {"scale"}, "unsupported custom envelope");
+  for (const auto& p : ENVELOPES)
+    checkUnavailable(calc, {p.name, 0},
+                     "envelope parameters take no site index");
+}
 
 }  // namespace derivtests
 

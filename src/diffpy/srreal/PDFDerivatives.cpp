@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -21,6 +22,9 @@
 #include <diffpy/srreal/DebyePDFCalculator.hpp>
 #include <diffpy/srreal/LinearBaseline.hpp>
 #include <diffpy/srreal/PDFCalculator.hpp>
+#include <diffpy/srreal/QResolutionEnvelope.hpp>
+#include <diffpy/srreal/ScaleEnvelope.hpp>
+#include <diffpy/srreal/SphericalShapeEnvelope.hpp>
 #include <diffpy/srreal/kernels/PairDerivatives.hpp>
 #include <diffpy/srreal/kernels/PairTable.hpp>
 
@@ -42,6 +46,32 @@ constexpr Width widths[] = {{"delta1", &G::ddelta1},
                             {"qbroad_seperable", &G::dqbroadsep},
                             {"width", &G::dwidth}};
 
+using EnvelopeDerivative = double (*)(const PDFEnvelope&, double r,
+                                      double value);
+struct EnvelopeParameter {
+  string_view name;
+  const char* type;
+  const type_info& builtin;
+  EnvelopeDerivative derivative;
+};
+
+constexpr EnvelopeParameter envelopes[] = {
+  {"scale", "scale", typeid(ScaleEnvelope),
+   [](const PDFEnvelope&, double, double) { return 1.0; }},
+  {"qdamp", "qresolution", typeid(QResolutionEnvelope),
+   [](const PDFEnvelope& env, double r, double value) {
+     const double q = static_cast<const QResolutionEnvelope&>(env).getQdamp();
+     return q > 0 ? -q * r * r * value : 0.0;
+   }},
+  {"spdiameter", "sphericalshape", typeid(SphericalShapeEnvelope),
+   [](const PDFEnvelope& env, double r, double) {
+     const double d =
+       static_cast<const SphericalShapeEnvelope&>(env).getSPDiameter();
+     if (d <= 0 || r >= d) return 0.0;
+     const double t = r / d;
+     return 1.5 * t * (1 - t * t) / d;
+   }}};
+
 // siteMSD reads only xx for isotropic sites and the upper triangle for
 // anisotropic ones. Test the leading principal minors of that tensor.
 bool positiveDisplacement(const StructureAdapter& s, int site) {
@@ -55,8 +85,8 @@ bool positiveDisplacement(const StructureAdapter& s, int site) {
 
 }  // namespace
 
-/// A request uses the calculator's cached factors and pair table, leaving
-/// the value, pair statistics and CPU or device workspace alone.
+/// Pair derivatives use the calculator's cached factors and pair table.
+/// Envelope derivatives use only the inputs to getPDF().
 template <class Calculator>
 struct PDFDerivatives {
   static constexpr bool debye = is_same_v<Calculator, DebyePDFCalculator>;
@@ -65,12 +95,25 @@ struct PDFDerivatives {
   conditional_t<debye, kernels::DebyePairSumArgs, kernels::PDFPairSumArgs>
     args{};
 
-  void configure(span<const PDFParameter>, span<Column>);
+  struct EnvelopeColumn {
+    size_t row;
+    const PDFEnvelope* envelope;
+    EnvelopeDerivative derivative;
+  };
+  set<string> envelopeTypes{};
+  vector<EnvelopeColumn> envelopeColumns{};
+  vector<Column> pairColumns{};
+  // Map the compact pair sum back to the requested row order.
+  vector<size_t> pairRows{};
+
+  void configure(span<const PDFParameter>);
+  void sumPairs(vector<QuantityType>&);
+  QuantityType envelopeFactors(const QuantityType&,
+                               vector<QuantityType>&) const;
   vector<QuantityType> get(const vector<PDFParameter>&);
 
   bool has(const PDFParameter& p) noexcept try {
-    Column column{};
-    configure({&p, 1}, {&column, 1});
+    configure({&p, 1});
     return true;
   } catch (...) {
     return false;
@@ -78,38 +121,58 @@ struct PDFDerivatives {
 };
 
 template <class Calculator>
-void PDFDerivatives<Calculator>::configure(span<const PDFParameter> parameters,
-                                           span<Column> columns) {
+void PDFDerivatives<Calculator>::configure(
+  span<const PDFParameter> parameters) {
   size_t i = 0;
   auto fail = [&](const char* reason) {
     throw invalid_argument("PDF derivative '" + parameters[i].name +
                            "': " + reason);
   };
-  if (typeid(calc) != typeid(Calculator))
-    fail(debye ? "derived DebyePDFCalculator" : "derived PDFCalculator");
-  if (calc.mevaluator->isParallel()) fail("partitioned parallel evaluation");
-  const auto& structure = calc.getStructure();
-  if (!structure) fail("call eval() first");
-  const char* reason;
-  if constexpr (debye)
-    reason = calc.configureDebyePairSum(args);
-  else
-    reason = calc.configurePDFPairSum(args);
-  if (reason) fail(reason);
-  const auto& state = calc.mallpairs.pairsum;
-  if (!calc.mevaluator->isValueCurrent(calc.ticker()) || !state ||
-      !state->evaluated)
-    fail("call eval() with the current configuration first");
-  if (!kernels::PairTable::matches(*state->evaluated, *structure))
-    fail("call eval() after modifying the structure");
-
-  const bool symmetry = kernels::PairTable::usesSymmetry(*structure);
+  const StructureAdapter* structure = nullptr;
+  bool symmetry = false;
+  int sites = 0;
   const Lattice* cell = nullptr;
   double slope = 0;
-  const int sites = calc.countSites();
   for (; i < parameters.size(); ++i) {
     const auto& [name, site] = parameters[i];
-    auto& c = columns[i];
+    if (auto e = ranges::find(envelopes, name, &EnvelopeParameter::name);
+        e != end(envelopes)) {
+      if (site != -1) fail("envelope parameters take no site index");
+      if (envelopeColumns.empty()) envelopeTypes = calc.usedEnvelopeTypes();
+      if (!envelopeTypes.contains(e->type)) fail("no such envelope in use");
+      const auto& env = *calc.getEnvelopeByType(e->type);
+      if (typeid(env) != e->builtin) fail("unsupported custom envelope");
+      envelopeColumns.push_back({i, &env, e->derivative});
+      continue;
+    }
+
+    // Report pair prerequisites at the first parameter that needs them.
+    if (!structure) {
+      if (typeid(calc) != typeid(Calculator))
+        fail(debye ? "derived DebyePDFCalculator" : "derived PDFCalculator");
+      if (calc.mevaluator->isParallel())
+        fail("partitioned parallel evaluation");
+      structure = calc.getStructure().get();
+      if (!structure) fail("call eval() first");
+      const char* reason;
+      if constexpr (debye)
+        reason = calc.configureDebyePairSum(args);
+      else
+        reason = calc.configurePDFPairSum(args);
+      if (reason) fail(reason);
+      const auto& state = calc.mallpairs.pairsum;
+      if (!calc.mevaluator->isValueCurrent(calc.ticker()) || !state ||
+          !state->evaluated)
+        fail("call eval() with the current configuration first");
+      if (!kernels::PairTable::matches(*state->evaluated, *structure))
+        fail("call eval() after modifying the structure");
+      symmetry = kernels::PairTable::usesSymmetry(*structure);
+      sites = calc.countSites();
+      pairColumns.reserve(parameters.size());
+      pairRows.reserve(parameters.size());
+    }
+    pairRows.push_back(i);
+    auto& c = pairColumns.emplace_back();
     if (auto it = ranges::find(lattice, name); it != end(lattice)) {
       if (site != -1) fail("lattice parameters take no site index");
       if (!cell) {
@@ -174,58 +237,99 @@ void PDFDerivatives<Calculator>::configure(span<const PDFParameter> parameters,
 }
 
 template <class Calculator>
-vector<QuantityType> PDFDerivatives<Calculator>::get(
-  const vector<PDFParameter>& parameters) {
-  if (parameters.empty()) return {};
-  if (parameters.size() > size_t(numeric_limits<int>::max()))
-    throw length_error("Too many PDF derivatives.");
-  vector<Column> columns(parameters.size());
-  configure(parameters, columns);
-  vector<QuantityType> rv(columns.size());
+void PDFDerivatives<Calculator>::sumPairs(vector<QuantityType>& rv) {
   const auto npts = calc.value().size();
-  if (!npts) return rv;
-  for (size_t i = 0; i < columns.size(); ++i) {
-    rv[i].resize(npts);
-    columns[i].row = rv[i].data();
+  for (size_t i = 0; i < pairColumns.size(); ++i) {
+    auto& row = rv[pairRows[i]];
+    row.resize(npts);
+    pairColumns[i].row = row.data();
   }
 
   // Use the current geometry even after a fast update.
   auto& state = *calc.mallpairs.pairsum;
   args.mask = calc.hasMask() ? &calc : nullptr;
-  QuantityType grid;
   if constexpr (debye) {
     args.g = state.table.geometryArgs(*calc.getStructure(), calc.mevaluatedrmin,
                                       calc.mevaluatedrmax);
-    kernels::debyeDerivativeSum(args, columns, state.derivatives);
-    grid = calc.getRgrid();
+    kernels::debyeDerivativeSum(args, pairColumns, state.derivatives);
   } else {
     args.g = state.table.geometryArgs(*calc.getStructure(), calc.rcalclo(),
                                       calc.rcalchi());
-    kernels::pdfDerivativeSum(args, columns, state.derivatives);
-    grid = calc.getExtendedRgrid();
+    kernels::pdfDerivativeSum(args, pairColumns, state.derivatives);
   }
+}
+
+template <class Calculator>
+QuantityType PDFDerivatives<Calculator>::envelopeFactors(
+  const QuantityType& grid, vector<QuantityType>& rv) const {
+  QuantityType factors(grid.size(), 1.0);
+  if (envelopeColumns.empty()) return calc.applyEnvelopes(grid, factors);
+
+  QuantityType pdf;
+  if constexpr (debye)
+    pdf = calc.getPDFAtQmin(calc.getQmin(), calc.getF(), grid);
+  else
+    pdf = calc.pdfBeforeEnvelopes(grid);
+  for (const auto& c : envelopeColumns) rv[c.row] = pdf;
+
+  // Keep applyEnvelopes' multiplication order. Each envelope row substitutes
+  // its derivative for one factor, even when that factor is zero.
+  for (const auto& type : envelopeTypes) {
+    const auto& env = *calc.getEnvelopeByType(type);
+    for (size_t j = 0; j < grid.size(); ++j) {
+      const double value = env(grid[j]);
+      factors[j] *= value;
+      for (const auto& c : envelopeColumns)
+        rv[c.row][j] *=
+          c.envelope == &env ? c.derivative(env, grid[j], value) : value;
+    }
+  }
+  if constexpr (!debye)
+    for (const auto& c : envelopeColumns) calc.cutRipplePoints(rv[c.row]);
+  return factors;
+}
+
+template <class Calculator>
+vector<QuantityType> PDFDerivatives<Calculator>::get(
+  const vector<PDFParameter>& parameters) {
+  if (parameters.empty()) return {};
+  if (parameters.size() > size_t(numeric_limits<int>::max()))
+    throw length_error("Too many PDF derivatives.");
+  configure(parameters);
+  vector<QuantityType> rv(parameters.size());
+  const bool pairs = !pairColumns.empty() && !calc.value().empty();
+  if (pairs)
+    sumPairs(rv);
+  else if (envelopeColumns.empty())
+    return rv;
 
   // Evaluate user envelopes once, on the calling thread.
-  const auto factors =
-    calc.applyEnvelopes(grid, QuantityType(grid.size(), 1.0));
-  const int workers =
-    min(int(columns.size()), kernels::workerCount(kernels::pairCount(args.g)));
+  QuantityType grid;
+  if constexpr (debye)
+    grid = calc.getRgrid();
+  else
+    grid = calc.getExtendedRgrid();
+  const auto factors = envelopeFactors(grid, rv);
+  if (!pairs) return rv;
+  const int workers = min(int(pairColumns.size()),
+                          kernels::workerCount(kernels::pairCount(args.g)));
   kernels::runWorkers(workers, [&](int worker) {
-    for (size_t i = worker; i < columns.size(); i += workers) {
+    for (size_t i = worker; i < pairColumns.size(); i += workers) {
+      auto& row = rv[pairRows[i]];
       QuantityType pdf;
       if constexpr (debye) {
-        calc.scaleF(rv[i]);
-        pdf = calc.getPDFAtQmin(calc.getQmin(), std::move(rv[i]), grid);
+        calc.scaleF(row);
+        pdf = calc.getPDFAtQmin(calc.getQmin(), std::move(row), grid);
       } else {
-        pdf = calc.extendedRDFperR(rv[i], grid);
-        if (columns[i].slope != 0.0)
+        pdf = calc.extendedRDFperR(row, grid);
+        if (pairColumns[i].slope != 0.0)
           for (size_t j = 0; j < pdf.size(); ++j)
-            pdf[j] += columns[i].slope * grid[j];
+            pdf[j] += pairColumns[i].slope * grid[j];
         pdf = calc.filterQRange(std::move(pdf));
       }
       for (size_t j = 0; j < pdf.size(); ++j) pdf[j] *= factors[j];
       if constexpr (!debye) calc.cutRipplePoints(pdf);
-      rv[i] = std::move(pdf);
+      row = std::move(pdf);
     }
   });
   return rv;

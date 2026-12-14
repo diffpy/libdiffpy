@@ -57,11 +57,16 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   QuantityType getRDFperR() const;
   QuantityType getF() const;
 
-  /// Whether an analytic derivative is available for the last eval().
+  /// Whether an analytic derivative of getPDF() is available.
   bool hasPDFDerivative(const PDFParameter&) const noexcept;
   /// Derivatives of getPDF() on getRgrid(), in the order requested.
   /// Returns one array per parameter, including repeated parameters.
-  /// Requires a current, unpartitioned evaluation with the built-in
+  /// With site = -1, scale, qdamp and spdiameter require only their
+  /// respective built-in envelopes (scale, qresolution and sphericalshape).
+  /// They differentiate the current getPDF() even before the first eval().
+  ///
+  /// The following requirements apply only to the other parameters.
+  /// They require a current, unpartitioned evaluation with the built-in
   /// PDFCalculator, Gaussian or cropped Gaussian profile and Jeong,
   /// Debye-Waller or constant peak width model. Re-evaluate after changing
   /// the structure, including in-place edits, evaluator or partition.
@@ -170,6 +175,7 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   QuantityType extendedRDF(std::span<const double> sum) const;
   QuantityType extendedRDFperR(std::span<const double> sum,
                                const QuantityType& rgrid) const;
+  QuantityType pdfBeforeEnvelopes(const QuantityType& rgrid) const;
   QuantityType filterQRange(QuantityType pdf) const;
   /// complete lower bound extension of the calculated grid
   double rcalclo() const;
