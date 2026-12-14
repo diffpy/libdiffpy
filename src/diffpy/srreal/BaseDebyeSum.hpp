@@ -85,6 +85,9 @@ class DLL_EXPORT BaseDebyeSum : public PairQuantity,
   virtual double sfSiteAtQ(int, const double& Q) const;
 
  private:
+  template <class>
+  friend struct PDFDerivatives;
+
   // methods
   double sfAverageAtkQ(int kq) const;
   /// cache structure factors data for a quick access during summation

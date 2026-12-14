@@ -79,6 +79,60 @@ TEST_CASE("TestDebyePDFDerivatives::test_lattice", "[DebyePDFDerivatives]") {
   checkDerivatives(crystal, LATTICE);
 }
 
+TEST_CASE("TestDebyePDFDerivatives::test_occupancy", "[DebyePDFDerivatives]") {
+  checkOccupancyDerivatives<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_occupancy_update",
+          "[DebyePDFDerivatives]") {
+  checkOccupancyUpdate<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_occupancy_availability",
+          "[DebyePDFDerivatives]") {
+  checkOccupancyAvailability<DebyePDFCalculator>();
+}
+
+TEST_CASE("TestDebyePDFDerivatives::test_occupancy_cutoff",
+          "[DebyePDFDerivatives]") {
+  // For like elements the normalized pair has the factor a*b/(a+b).
+  // At fixed cutoff its derivative in a has the factor (b/(a+b))^2.
+  auto s = asCluster(*loadPeriodic("Ni.stru"));
+  s->erase(s->begin() + 2, s->end());
+  for (auto& atom : *s) atom.uij_cartn = 0.06 * R3::identity();
+  const double b = 0.73;
+  s->at(1).occupancy = b;
+  size_t unitSupport = 0;
+  for (double a : {0.0, 0.003}) {
+    // Use the value at unit occupancy for an empty end. The smaller
+    // nonzero occupancy must truncate sooner.
+    const double ref = a == 0.0 ? 1.0 : a;
+    s->at(0).occupancy = ref;
+    DebyePDFCalculator calc;
+    calc.eval(s);
+    REQUIRE(calc.getDebyePrecision() > 0.0);
+    const auto& v = calc.value();
+    const size_t support =
+      std::ranges::count_if(v, [](double x) { return x != 0; });
+    REQUIRE(support > 0);
+    REQUIRE(support < v.size() - 1);
+    if (a == 0.0)
+      unitSupport = support;
+    else
+      REQUIRE(support < unitSupport);
+    auto expected = calc.getPDF();
+    for (double& x : expected) x *= (ref + b) * b / (ref * (a + b) * (a + b));
+    if (a == 0.0) {
+      s->at(0).occupancy = a;
+      calc.eval(s);
+    } else {
+      checkOccupancyIdentity(calc);
+    }
+    const auto row = calc.getPDFDerivatives({{"occupancy", 0}}).at(0);
+    CHECK(maxRelativeError(row, expected) <= KERNEL_TOLERANCE);
+  }
+}
+
 TEST_CASE("TestDebyePDFDerivatives::test_settings", "[DebyePDFDerivatives]") {
   const auto s = triclinic();
   for (int i = 0; i < s->countSites(); ++i)

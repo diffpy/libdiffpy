@@ -28,11 +28,14 @@ namespace {
 
 /// Sum the tangents before evaluating a group.
 struct Tangents {
-  double dd, dw;
+  double dd, dw, da = 0.0;
+
+  bool nonzero() const { return dd != 0.0 || dw != 0.0 || da != 0.0; }
 
   Tangents& operator+=(const Tangents& other) {
     dd += other.dd;
     dw += other.dw;
+    da += other.da;
     return *this;
   }
 };
@@ -59,10 +62,12 @@ Tangents pairTangents(const PDFDerivativeColumn& column,
   switch (column.kind) {
     case Width:
       return {0, w.*column.width};
+    case Occupancy:
     case Uiso:
     case Uij: {
       // An image of the same site contributes at both ends.
       const int ends = (p.site0 == column.site) + (p.site1 == column.site);
+      if (column.kind == Occupancy) return {0, 0, double(ends)};
       const double partial = column.kind == Uiso
                                ? 1.0
                                : tensorPartial(grad.dist, column.component,
@@ -84,7 +89,7 @@ Tangents pairTangents(const PDFDerivativeColumn& column,
 
 void addGaussianPeak(const PDFPairSumArgs& a, GaussianPolyWindow window,
                      double* out, const DerivativeGroups::Group& g) {
-  const auto [sd, sw] = g.scale;
+  const auto [sd, sw, sa] = g.scale;
   const double half = a.halfboundrel * g.width;
   const int ilo = gridIndex(g.dist - half, a.rstep, a.rlosteps, 0, a.npts);
   const int ihi = gridIndex(g.dist + half, a.rstep, a.rlosteps, 1, a.npts);
@@ -93,7 +98,8 @@ void addGaussianPeak(const PDFPairSumArgs& a, GaussianPolyWindow window,
     g.dist,        g.width, 1.0, a.height / g.width, bool(a.cropped),
     a.halfboundrel};
   const double b = 4 * std::numbers::ln2 / (g.width * g.width);
-  window({peak, -sd / g.dist - sw / g.width, 2 * b * sd, 2 * b * sw / g.width});
+  const double c0 = sa != 0.0 ? sa : -sd / g.dist - sw / g.width;
+  window({peak, c0, 2 * b * sd, 2 * b * sw / g.width});
 }
 
 }  // namespace
@@ -176,8 +182,9 @@ void groupTangents(const PairSumArgs& a, const Columns& columns, long long k,
     if (w.dmsd != 0.0) grad.width += w.dmsd * msdGradient(a.g, p, grad.dist);
   }
   for (size_t j = 0; j < columns.items.size(); ++j) {
-    const auto t = pairTangents(*columns.items[j], a.g, p, w, grad);
-    if (t.dd != 0.0 || t.dw != 0.0) groupPair(groups[j], p, w.width, t);
+    const auto& c = *columns.items[j];
+    const auto t = pairTangents(c, a.g, p, w, grad);
+    if (t.nonzero()) groupPair(groups[j], p, w.width, c, t);
   }
 }
 
@@ -209,7 +216,7 @@ void sumDerivatives(const PairSumArgs& a, int npts,
       for (size_t j = 0; j < list.items.size(); ++j) {
         double* out = output(j);
         for (const auto& g : groups[j].groups())
-          if (g.scale.dd != 0.0 || g.scale.dw != 0.0) addPeak(out, g);
+          if (g.scale.nonzero()) addPeak(out, g);
         groups[j].clear();
       }
     };
@@ -269,8 +276,14 @@ void pdfDerivativeSum(const PDFPairSumArgs& a,
                       PDFDerivativeIndex& index) {
   const auto window = pairSumKernel(true).gaussianPolyWindow;
   auto group = [&](DerivativeGroups& groups, const Pair& p, double width,
-                   Tangents t) {
+                   const PDFDerivativeColumn& c, Tangents t) {
     if (width <= 0.0) return;
+    if (c.kind == PDFDerivativeColumn::Occupancy) {
+      const int other = p.site0 == c.site ? p.site1 : p.site0;
+      t.da *= c.sf * a.sfsite[other] * p.weight;
+      groups.add(p.dist, width, 0, t);
+      return;
+    }
     const double s = a.sfsite[p.site0] * a.sfsite[p.site1] * p.weight;
     groups.add(p.dist, width, 0, {s * t.dd, s * t.dw});
   };
@@ -285,13 +298,26 @@ void debyeDerivativeSum(const DebyePairSumArgs& a,
                         PDFDerivativeIndex& index) {
   const auto debye = pairSumKernel(true).debyeDerivative;
   auto group = [&](DerivativeGroups& groups, const Pair& p, double width,
-                   Tangents t) {
+                   const PDFDerivativeColumn& c, Tangents t) {
+    if (c.kind == PDFDerivativeColumn::Occupancy) {
+      const int other = p.site0 == c.site ? p.site1 : p.site0;
+      if (a.occupancy[a.typeofsite[other]] == 0.0) return;
+      const double occ = a.occupancy[a.typeofsite[c.site]];
+      if (occ != 0.0) t.da /= occ;
+    }
     // Even a pair of zero width contributes when its distance changes.
     groupDebyePair(a, groups, p, width, t);
   };
   auto peak = [&](double* out, const DerivativeGroups::Group& g) {
-    const auto [sd, sw] = g.scale;
-    debye({debyeSumArgs(a, out, g, 1.0), -sd / g.dist, sd,
+    const auto [sd, sw, sa] = g.scale;
+    auto sum = debyeSumArgs(a, out, g, 1.0);
+    // Keep the value's cutoff unless the differentiated end is empty.
+    // The other end has already been checked for nonzero occupancy.
+    if (sa != 0.0) {
+      if (sum.occ0 == 0.0) sum.occ0 = 1.0;
+      if (sum.occ1 == 0.0) sum.occ1 = 1.0;
+    }
+    debye({sum, sa != 0.0 ? sa : -sd / g.dist, sd,
            -g.width * sw / PAIR_SIGMA_TO_FWHM});
   };
   sumDerivatives(a, a.nq, columns, index, group, peak);

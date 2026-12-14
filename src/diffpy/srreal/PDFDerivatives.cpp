@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numbers>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 #include <typeinfo>
 #include <utility>
 
+#include <diffpy/mathutils.hpp>
 #include <diffpy/srreal/DebyePDFCalculator.hpp>
 #include <diffpy/srreal/LinearBaseline.hpp>
 #include <diffpy/srreal/PDFCalculator.hpp>
@@ -103,11 +105,13 @@ struct PDFDerivatives {
   set<string> envelopeTypes{};
   vector<EnvelopeColumn> envelopeColumns{};
   vector<Column> pairColumns{};
+  bool needOccupancySlopes = false;
   // Map the compact pair sum back to the requested row order.
   vector<size_t> pairRows{};
 
   void configure(span<const PDFParameter>);
   void sumPairs(vector<QuantityType>&);
+  void addOccupancyNormalization(const Column&, QuantityType&) const;
   QuantityType envelopeFactors(const QuantityType&,
                                vector<QuantityType>&) const;
   vector<QuantityType> get(const vector<PDFParameter>&);
@@ -127,6 +131,17 @@ void PDFDerivatives<Calculator>::configure(
   auto fail = [&](const char* reason) {
     throw invalid_argument("PDF derivative '" + parameters[i].name +
                            "': " + reason);
+  };
+  auto linearBaseline = [&]() -> const LinearBaseline* {
+    if constexpr (!debye) {
+      const auto& baseline = *calc.getBaseline();
+      if (baseline.type() == "linear") {
+        if (typeid(baseline) != typeid(LinearBaseline))
+          fail("unsupported custom linear baseline");
+        return static_cast<const LinearBaseline*>(&baseline);
+      }
+    }
+    return nullptr;
   };
   const StructureAdapter* structure = nullptr;
   bool symmetry = false;
@@ -185,14 +200,8 @@ void PDFDerivatives<Calculator>::configure(
                 "lattice derivatives with symmetry expansion require "
                 "isotropic sites");
         }
-        if constexpr (!debye) {
-          const auto& baseline = *calc.getBaseline();
-          if (baseline.type() == "linear") {
-            if (typeid(baseline) != typeid(LinearBaseline))
-              fail("unsupported custom linear baseline");
-            slope = static_cast<const LinearBaseline&>(baseline).getSlope();
-          }
-        }
+        if (const auto* baseline = linearBaseline())
+          slope = baseline->getSlope();
       }
       c.kind = Column::Lattice;
       c.component = int(it - lattice);
@@ -213,7 +222,9 @@ void PDFDerivatives<Calculator>::configure(
           (c.width == &G::dwidth ? Model::Constant : Model::Jeong))
         fail("not an attribute of the current peak width model");
     } else {
-      if (name == "uiso")
+      if (name == "occupancy")
+        c.kind = Column::Occupancy;
+      else if (name == "uiso")
         c.kind = Column::Uiso;
       else if (auto axis = ranges::find(positions, name);
                axis != end(positions)) {
@@ -225,13 +236,24 @@ void PDFDerivatives<Calculator>::configure(
       } else
         fail("unknown PDF parameter");
       if (site < 0 || site >= sites) fail("site index out of range");
+      c.site = site;
+      if (c.kind == Column::Occupancy) {
+        const double total = calc.mstructure_cache.totaloccupancy;
+        if (!(debye ? mathutils::eps_gt(total, 0.0) : total > 0.0))
+          fail("total occupancy is not positive");
+        if constexpr (!debye) {
+          if (calc.sfAverage() == 0.0)
+            fail("average scattering factor is zero");
+          needOccupancySlopes = linearBaseline() != nullptr;
+        }
+        continue;
+      }
       if (symmetry && c.kind != Column::Uiso)
         fail("site components require positions without symmetry expansion");
       if (c.kind != Column::Position &&
           args.w.kind != kernels::PairWidthArgs::Constant &&
           !positiveDisplacement(*structure, site))
         fail("site displacement is not positive");
-      c.site = site;
     }
   }
 }
@@ -239,23 +261,66 @@ void PDFDerivatives<Calculator>::configure(
 template <class Calculator>
 void PDFDerivatives<Calculator>::sumPairs(vector<QuantityType>& rv) {
   const auto npts = calc.value().size();
+  const auto& structure = *calc.getStructure();
+  QuantityType slopes;
+  if constexpr (!debye) {
+    if (needOccupancySlopes) {
+      slopes.resize(calc.countSites());
+      calc.activeOccupancy(slopes);
+      const double scale =
+        -4 * numbers::pi *
+        (structure.numberDensity() / calc.mstructure_cache.totaloccupancy);
+      for (double& slope : slopes) slope *= scale;
+    }
+  }
   for (size_t i = 0; i < pairColumns.size(); ++i) {
     auto& row = rv[pairRows[i]];
     row.resize(npts);
-    pairColumns[i].row = row.data();
+    auto& c = pairColumns[i];
+    c.row = row.data();
+    if constexpr (!debye) {
+      if (c.kind == Column::Occupancy) {
+        c.sf = calc.getScatteringFactorTable()->lookup(
+          structure.siteAtomType(c.site));
+        if (needOccupancySlopes) c.slope = slopes[c.site];
+      }
+    }
   }
 
   // Use the current geometry even after a fast update.
   auto& state = *calc.mallpairs.pairsum;
   args.mask = calc.hasMask() ? &calc : nullptr;
   if constexpr (debye) {
-    args.g = state.table.geometryArgs(*calc.getStructure(), calc.mevaluatedrmin,
+    args.g = state.table.geometryArgs(structure, calc.mevaluatedrmin,
                                       calc.mevaluatedrmax);
     kernels::debyeDerivativeSum(args, pairColumns, state.derivatives);
   } else {
-    args.g = state.table.geometryArgs(*calc.getStructure(), calc.rcalclo(),
-                                      calc.rcalchi());
+    args.g =
+      state.table.geometryArgs(structure, calc.rcalclo(), calc.rcalchi());
     kernels::pdfDerivativeSum(args, pairColumns, state.derivatives);
+  }
+}
+
+// Add V d(log N) to dV before the usual normalization N = 1 / (T <f>^2).
+template <class Calculator>
+void PDFDerivatives<Calculator>::addOccupancyNormalization(
+  const Column& c, QuantityType& row) const {
+  const auto& value = calc.value();
+  const double total = calc.mstructure_cache.totaloccupancy;
+  const double ratio = args.g.multiplicity[c.site] / total;
+  if constexpr (debye) {
+    const auto curve = args.curve[args.typeofsite[c.site]];
+    const auto* sf = args.sf + size_t(curve) * args.nq;
+    for (int k = args.kqlo; k < args.kqhi; ++k) {
+      const double avg = calc.mstructure_cache.sfaverageatkq[k];
+      if (avg * total == 0.0)
+        row[k] = 0.0;
+      else
+        row[k] += value[k] * ratio * (1 - 2 * sf[k] / avg);
+    }
+  } else {
+    const double scale = ratio * (1 - 2 * c.sf / calc.sfAverage());
+    for (size_t k = 0; k < row.size(); ++k) row[k] += value[k] * scale;
   }
 }
 
@@ -316,6 +381,8 @@ vector<QuantityType> PDFDerivatives<Calculator>::get(
   kernels::runWorkers(workers, [&](int worker) {
     for (size_t i = worker; i < pairColumns.size(); i += workers) {
       auto& row = rv[pairRows[i]];
+      if (pairColumns[i].kind == Column::Occupancy)
+        addOccupancyNormalization(pairColumns[i], row);
       QuantityType pdf;
       if constexpr (debye) {
         calc.scaleF(row);

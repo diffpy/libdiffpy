@@ -109,6 +109,28 @@ TEST_CASE("TestPDFDerivatives::test_displacement_limits", "[PDFDerivatives]") {
   checkDisplacementLimits<PDFCalculator>(setup);
 }
 
+TEST_CASE("TestPDFDerivatives::test_occupancy", "[PDFDerivatives]") {
+  checkOccupancyDerivatives<PDFCalculator>();
+  auto s = triclinic();
+  s->at(5).occupancy = 0.0;
+  checkOccupancyFD<PDFCalculator>(s, withJeong([](auto& c) {
+                                    c.setBaselineByType("zero");
+                                    c.setPeakProfileByType("croppedgaussian");
+                                    c.setQmin(1.2);
+                                    c.setQmax(23);
+                                    c.setPairMask(0, 5, false);
+                                  }));
+}
+
+TEST_CASE("TestPDFDerivatives::test_occupancy_update", "[PDFDerivatives]") {
+  checkOccupancyUpdate<PDFCalculator>();
+}
+
+TEST_CASE("TestPDFDerivatives::test_occupancy_availability",
+          "[PDFDerivatives]") {
+  checkOccupancyAvailability<PDFCalculator>();
+}
+
 TEST_CASE("TestPDFDerivatives::test_crystal_displacements",
           "[PDFDerivatives]") {
   const auto crystal = asCrystal(*loadPeriodic("CaTiO3.stru"));

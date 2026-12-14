@@ -81,16 +81,21 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   ///   derivatives the Jeong and Debye-Waller models require positive Uxx at
   ///   isotropic sites and a positive definite tensor at anisotropic sites.
   ///   With constant width these derivatives are always zero.
+  /// - With a zero-based site index, occupancy varies siteOccupancy(site),
+  ///   including at zero site occupancy. It requires positive total
+  ///   occupancy and a nonzero average scattering factor.
   /// - With site = -1, a, b, c, alpha, beta, gamma vary the lattice at
   ///   fixed fractional positions and Cartesian tensors. Angle derivatives
   ///   are per degree. A baseline named "linear" must be the built-in
-  ///   LinearBaseline for lattice derivatives.
+  ///   LinearBaseline for lattice and occupancy derivatives.
   ///
   /// Atomic and periodic adapters support all site parameters. With crystal
-  /// symmetry expansion only uiso is available per site. Lattice parameters
-  /// require a periodic or crystal source and, with symmetry expansion,
-  /// all sites isotropic. nosymmetry disables expansion but keeps the source
-  /// lattice. nometa does not change availability.
+  /// symmetry expansion, only uiso and occupancy are available per site.
+  /// They vary all symmetry positions of the indexed site in the asymmetric
+  /// unit together. Lattice parameters require a periodic or crystal source
+  /// and, with symmetry expansion, all sites isotropic. nosymmetry disables
+  /// expansion but keeps the source lattice. nometa does not change
+  /// availability.
   ///
   /// Leaves the value and evaluator unchanged. Throws std::invalid_argument
   /// naming the parameter and reason if any derivative is unavailable.
@@ -206,6 +211,8 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   const double& sfSite(int) const;
   /// average scattering factor
   double sfAverage() const;
+  /// Pass a zero-filled entry per site to also compute the gradient.
+  double activeOccupancy(std::span<double> gradient = {}) const;
   void cacheStructureData();
   void cacheRlimitsData();
 

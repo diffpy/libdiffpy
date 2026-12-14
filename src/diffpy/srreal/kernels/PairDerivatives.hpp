@@ -27,11 +27,13 @@ struct WidthGradient;
 
 /// One output column. Site parameters affect only pairs with that site.
 struct PDFDerivativeColumn {
-  enum Kind { Width, Uiso, Uij, Position, Lattice } kind;
+  enum Kind { Width, Uiso, Uij, Position, Lattice, Occupancy } kind;
   int site = -1;
   /// Position axis, tensor index (xx, yy, zz, xy, xz, yz) or lattice parameter.
   int component = 0;
   double WidthGradient::* width = nullptr;
+  /// Real-space scattering factor before multiplying by site occupancy.
+  double sf = 0.0;
   R3::Matrix lattice;
   double slope = 0.0;
   double* row = nullptr;

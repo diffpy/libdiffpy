@@ -592,7 +592,14 @@ void PDFCalculator::cacheStructureData() {
   mstructure_cache.sfaverage = (totocc == 0.0) ? 0.0 : (totsf / totocc);
   // totaloccupancy
   mstructure_cache.totaloccupancy = totocc;
-  // active occupancy
+  mstructure_cache.activeoccupancy = this->activeOccupancy();
+}
+
+double PDFCalculator::activeOccupancy(span<double> gradient) const {
+  const int cntsites = this->countSites();
+  const double totocc = mstructure_cache.totaloccupancy;
+  assert(gradient.empty() ||
+         (gradient.size() == size_t(cntsites) && totocc > 0));
   double invmasktotal = 0.0;
   for (auto&& ij : minvertpairmask) {
     const int& i = ij.first;
@@ -600,15 +607,25 @@ void PDFCalculator::cacheStructureData() {
     bool outofbounds = (i < 0 || i >= cntsites || j < 0 || j >= cntsites);
     if (outofbounds) continue;
     int sumscale = (i == j) ? 1 : 2;
-    double occij = sumscale * mstructure->siteOccupancy(i) *
-                   mstructure->siteMultiplicity(i) *
-                   mstructure->siteOccupancy(j) *
-                   mstructure->siteMultiplicity(j);
-    invmasktotal += occij;
+    const double oi = mstructure->siteOccupancy(i);
+    const double mi = mstructure->siteMultiplicity(i);
+    const double oj = mstructure->siteOccupancy(j);
+    const double mj = mstructure->siteMultiplicity(j);
+    invmasktotal += sumscale * oi * mi * oj * mj;
+    if (!gradient.empty()) {
+      gradient[i] += sumscale * mi * oj * mj;
+      gradient[j] += sumscale * oi * mi * mj;
+    }
   }
   if (totocc > 0.0) invmasktotal /= totocc;
-  mstructure_cache.activeoccupancy =
-    (mdefaultpairmask) ? (totocc - invmasktotal) : invmasktotal;
+  // Differentiate the inverted pairs' share I / T, including both ends
+  // of a diagonal pair and the change in total occupancy T.
+  for (size_t i = 0; i < gradient.size(); ++i) {
+    const double m = mstructure->siteMultiplicity(i);
+    const double share = (gradient[i] - invmasktotal * m) / totocc;
+    gradient[i] = mdefaultpairmask ? m - share : share;
+  }
+  return mdefaultpairmask ? totocc - invmasktotal : invmasktotal;
 }
 
 void PDFCalculator::cacheRlimitsData() {

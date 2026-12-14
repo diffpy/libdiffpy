@@ -32,6 +32,7 @@
 #include <diffpy/srreal/DebyePDFCalculator.hpp>
 #include <diffpy/srreal/GaussianProfile.hpp>
 #include <diffpy/srreal/JeongPeakWidth.hpp>
+#include <diffpy/srreal/LinearBaseline.hpp>
 #include <diffpy/srreal/PDFCalculator.hpp>
 #include <diffpy/srreal/ScaleEnvelope.hpp>
 
@@ -290,6 +291,127 @@ inline void checkUnavailable(auto& calc, const PDFParameter& p,
   }
 }
 
+// Scaling every occupancy scales the whole PDF, including a masked baseline.
+inline Rows checkOccupancyIdentity(auto& calc) {
+  const auto& s = *calc.getStructure();
+  Parameters params;
+  for (int i = 0; i < s.countSites(); ++i) params.push_back({"occupancy", i});
+  for (const auto& p : params) REQUIRE(calc.hasPDFDerivative(p));
+  auto rows = calc.getPDFDerivatives(params);
+  REQUIRE(rows.size() == params.size());
+  const auto pdf = calc.getPDF();
+  QuantityType sum(pdf.size(), 0.0);
+  for (int i = 0; i < s.countSites(); ++i)
+    addScaled(sum, rows[i], s.siteOccupancy(i));
+  CHECK(maxRelativeError(sum, pdf) <= KERNEL_TOLERANCE);
+  return rows;
+}
+
+template <class Calculator>
+void checkOccupancyFD(const StructureAdapterPtr& s,
+                      const std::function<void(Calculator&)>& setup) {
+  Calculator calc;
+  setup(calc);
+  calc.eval(s);
+  const auto rows = checkOccupancyIdentity(calc);
+  for (int i = 0; i < s->countSites(); ++i) {
+    const auto fd = centralDifference<Calculator>(
+      s, setup, 5e-6,
+      [i](auto&, auto& source, double h) { source[i].occupancy += h; });
+    INFO("site " << i << ", occupancy " << s->siteOccupancy(i));
+    INFO("Max absolute error " << maxRelativeError(rows[i], fd, 1.0));
+    checkFD("occupancy", rows[i], fd);
+  }
+}
+
+template <class Calculator>
+void checkOccupancyDerivatives() {
+  // Two Ti sites (one on a special position), Ca and O.
+  auto s = mixedSites();
+  s->at(2) = s->at(5);
+  s->at(3) = s->at(8);
+  for (int i = 0; i < 4; ++i) s->at(i).occupancy = 0.31 + 0.19 * i;
+  auto crystal = asCrystal(*s);
+  crystal->erase(crystal->begin() + 4, crystal->end());
+  s->erase(s->begin() + 4, s->end());
+  REQUIRE(crystal->siteMultiplicity(0) > 1);
+  REQUIRE(crystal->siteMultiplicity(0) != crystal->siteMultiplicity(1));
+  const Form forms[] = {
+    {"cluster", asCluster(*s)},
+    {"periodic", s},
+    {"crystal", crystal},
+    {"nometa", std::make_shared<NoMetaStructureAdapter>(crystal)},
+    {"nosymmetry", nosymmetry(crystal)}};
+  const std::function<void(Calculator&)> models[] = {
+    setupJeong, setupDebyeWaller, setupConstant};
+  for (const auto& [name, form] : forms) {
+    INFO(name);
+    for (const auto& model : models) {
+      checkOccupancyFD<Calculator>(form, model);
+      for (bool mask : {true, false}) {
+        INFO("default mask " << mask);
+        checkOccupancyFD<Calculator>(form, [&](Calculator& c) {
+          model(c);
+          c.setScatteringFactorTableByType("neutron");
+          c.maskAllPairs(mask);
+          c.setPairMask(0, 2, !mask);
+          c.setPairMask(2, 2, !mask);
+          c.setQmin(1.7);
+          c.setQmax(23);
+          if constexpr (requires { c.setQstep(0.065); }) c.setQstep(0.065);
+        });
+      }
+    }
+  }
+  // Empty sites at either end, including their own symmetry images.
+  crystal->at(0).occupancy = crystal->at(3).occupancy = 0.0;
+  checkOccupancyFD<Calculator>(crystal, setupJeong);
+  // Zero width skips real-space peaks but leaves the baseline and Debye sum.
+  for (auto& atom : *s) atom.uij_cartn = R3::zeromatrix();
+  checkOccupancyFD<Calculator>(s, setupDebyeWaller);
+}
+
+template <class Calculator>
+void checkOccupancyAvailability() {
+  Calculator calc;
+  const PDFParameter p{"occupancy", 0};
+  const auto s = asCluster(*loadPeriodic("Ni.stru"));
+  s->erase(s->begin() + 2, s->end());
+  calc.eval(s);
+  checkUnavailable(calc, {"occupancy"}, "site index out of range");
+  checkUnavailable(calc, {"occupancy", 2}, "site index out of range");
+  s->at(0).occupancy = 0.0;
+  checkUnavailable(calc, p, "call eval() after modifying the structure");
+  s->at(1).occupancy = 0.0;
+  calc.eval(s);
+  checkUnavailable(calc, p, "total occupancy is not positive");
+  s->at(1).occupancy = 1e-10;
+  calc.eval(s);
+  if constexpr (requires { calc.getBaseline(); })
+    CHECK(calc.hasPDFDerivative(p));
+  else
+    checkUnavailable(calc, p, "total occupancy is not positive");
+
+  // Opposite scattering factors give zero average but a nonzero pair term.
+  s->at(0).occupancy = s->at(1).occupancy = 1.0;
+  s->at(1).atomtype = "Cu";
+  const auto& table = calc.getScatteringFactorTable();
+  table->setCustomAs("Cu", "Ni", -table->lookup("Ni"));
+  calc.eval(s);
+  if constexpr (requires { calc.getBaseline(); }) {
+    checkUnavailable(calc, p, "average scattering factor is zero");
+    struct CustomLinear : LinearBaseline {};
+    table->resetAll();
+    calc.setBaseline(std::make_shared<CustomLinear>());
+    calc.eval(s);
+    checkUnavailable(calc, p, "unsupported custom linear baseline");
+  } else {
+    REQUIRE(calc.hasPDFDerivative(p));
+    CHECK(calc.getPDFDerivatives({p}).at(0) ==
+          QuantityType(calc.getRgrid().size(), 0.0));
+  }
+}
+
 template <class Calculator>
 void checkDisplacementLimits(const auto& positionSetup) {
   const auto s = asCluster(*mixedSites());
@@ -449,6 +571,47 @@ inline PeriodicStructureAdapterPtr largeCell() {
 inline bool sameBits(const QuantityType& a, const QuantityType& b) {
   return std::ranges::equal(std::as_bytes(std::span(a)),
                             std::as_bytes(std::span(b)));
+}
+
+template <class Calculator>
+void checkOccupancyUpdate() {
+  const auto s = largeCell();
+  const auto changed =
+    std::static_pointer_cast<PeriodicStructureAdapter>(s->clone());
+  changed->at(17).occupancy = 0.37;
+  const int last = s->countSites() - 1;
+  const Parameters params = {{"occupancy", 17}, {"x", 17},
+                             {"scale"},         {"a"},
+                             {"uiso", 17},      {"occupancy", 0},
+                             {"u13", 17},       {"delta2"},
+                             {"qdamp"},         {"spdiameter"},
+                             {"occupancy", 17}, {"occupancy", last}};
+  Calculator calc, fresh;
+  for (auto* c : {&calc, &fresh}) {
+    setupLarge(*c);
+    c->addEnvelopeByType("sphericalshape");
+    c->setDoubleAttr("spdiameter", 14.75);
+    c->setPairMask(0, 17, false);
+  }
+  calc.eval(s);
+  calc.eval(changed);
+  REQUIRE(calc.getEvaluatorTypeUsed() == OPTIMIZED);
+  const auto value = calc.value(), pdf = calc.getPDF();
+  const auto rows = calc.getPDFDerivatives(params);
+  REQUIRE(rows.size() == params.size());
+  fresh.eval(changed);
+  checkRows(rows, fresh.getPDFDerivatives(params));
+  // Single-site requests use one worker even for this long pair list.
+  for (size_t i = 0; i < params.size(); ++i) {
+    INFO(params[i].name);
+    CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
+  }
+  CHECK(sameBits(calc.value(), value));
+  CHECK(sameBits(calc.getPDF(), pdf));
+  CHECK(calc.getEvaluatorType() == OPTIMIZED);
+  CHECK(calc.getEvaluatorTypeUsed() == OPTIMIZED);
+  calc.eval(s);
+  CHECK(calc.getEvaluatorTypeUsed() == OPTIMIZED);
 }
 
 template <class Calculator>
