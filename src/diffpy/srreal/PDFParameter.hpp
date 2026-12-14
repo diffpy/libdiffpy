@@ -17,10 +17,11 @@
 namespace diffpy {
 namespace srreal {
 
-/// A parameter of an analytic derivative of getPDF().
+/// Names a parameter for getPDFDerivatives().
 struct PDFParameter {
   std::string name;
-  int site = -1;  // site index for parameters of one site, -1 otherwise
+  /// Zero-based site index for a parameter of one site, otherwise -1.
+  int site = -1;
 };
 
 }  // namespace srreal

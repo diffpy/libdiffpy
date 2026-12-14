@@ -74,28 +74,12 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
   QuantityType getRDF() const;
   QuantityType getRDFperR() const;
 
-  /// Whether an analytic derivative of getPDF() is available.
+  /// True if getPDFDerivatives() accepts this parameter now.
   bool hasPDFDerivative(const PDFParameter&) const noexcept;
-  /// Derivatives of getPDF() on getRgrid(), one row per requested parameter
-  /// in order, including repeats. See PDFCalculator::getPDFDerivatives for
-  /// the names, site indices, envelope, displacement and symmetry rules.
-  /// Envelope parameters need only the corresponding built-in envelope.
-  /// Other parameters require a current, unpartitioned eval() with the
-  /// built-in DebyePDFCalculator, a supported structure adapter and a Jeong,
-  /// Debye-Waller or constant width model. There is no peak profile or
-  /// baseline constraint. Occupancy derivatives require total occupancy
-  /// above the Debye sum's zero tolerance. Before the transform to r, they
-  /// vanish at Q points with zero average scattering factor.
-  ///
-  /// The Q grid, each pair's precision cutoff index and the pair range
-  /// stay fixed at evaluation. For a site of zero occupancy, the occupancy
-  /// derivative uses the cutoff of the pair term with that end's occupancy
-  /// set to one. Pairs with two zero occupancies contribute zero.
-  /// After setRstep() the derivatives use the new r-grid without another
-  /// eval(). For pair derivatives, re-evaluate after editing the structure
-  /// or changing the evaluator or partition.
-  /// Leaves the value and evaluator unchanged. Throws std::invalid_argument
-  /// naming the parameter and reason if any derivative is unavailable.
+  /// Analytic derivatives of getPDF(), as PDFCalculator::getPDFDerivatives:
+  /// the same parameters and conditions, without the one on the peak
+  /// profile. The derivatives hold fixed the Q grid and, for each pair,
+  /// the Q at which debyeprecision ends its sum.
   std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);
 
   // Q-range configuration

@@ -57,48 +57,38 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   QuantityType getRDFperR() const;
   QuantityType getF() const;
 
-  /// Whether an analytic derivative of getPDF() is available.
+  /// True if getPDFDerivatives() accepts this parameter now.
   bool hasPDFDerivative(const PDFParameter&) const noexcept;
-  /// Derivatives of getPDF() on getRgrid(), in the order requested.
-  /// Returns one array per parameter, including repeated parameters.
-  /// With site = -1, scale, qdamp and spdiameter require only their
-  /// respective built-in envelopes (scale, qresolution and sphericalshape).
-  /// They differentiate the current getPDF() even before the first eval().
+  /// Analytic derivatives of getPDF() with respect to the given parameters:
+  /// one array on getRgrid() per parameter, in the order requested.
   ///
-  /// The following requirements apply only to the other parameters.
-  /// They require a current, unpartitioned evaluation with the built-in
-  /// PDFCalculator, Gaussian or cropped Gaussian profile and Jeong,
-  /// Debye-Waller or constant peak width model. Re-evaluate after changing
-  /// the structure, including in-place edits, evaluator or partition.
+  /// Parameters of the calculator, with site = -1:
+  /// - scale, qdamp and spdiameter of the built-in scale, qresolution and
+  ///   sphericalshape envelopes. They are available whenever that envelope
+  ///   is in use.
+  /// - delta1, delta2, qbroad and qbroad_seperable of the Jeong peak width
+  ///   model, or width of the constant model.
+  /// - a, b, c, alpha, beta and gamma of the lattice, at fixed fractional
+  ///   coordinates. The angles are in degrees.
   ///
-  /// - With site = -1, the Jeong model supports delta1, delta2, qbroad
-  ///   and qbroad_seperable. The constant model supports width.
-  /// - With a zero-based site index, x, y, z vary the Cartesian position
-  ///   at fixed lattice. The displacement parameter uiso shifts all three
-  ///   diagonal entries of the Cartesian tensor together. Of the individual
-  ///   elements u11, u22, u33, u12, u13, u23, only u11 affects an isotropic
-  ///   site. Off-diagonal elements vary in symmetric pairs. For displacement
-  ///   derivatives the Jeong and Debye-Waller models require positive Uxx at
-  ///   isotropic sites and a positive definite tensor at anisotropic sites.
-  ///   With constant width these derivatives are always zero.
-  /// - With a zero-based site index, occupancy varies siteOccupancy(site),
-  ///   including at zero site occupancy. It requires positive total
-  ///   occupancy and a nonzero average scattering factor.
-  /// - With site = -1, a, b, c, alpha, beta, gamma vary the lattice at
-  ///   fixed fractional positions and Cartesian tensors. Angle derivatives
-  ///   are per degree. A baseline named "linear" must be the built-in
-  ///   LinearBaseline for lattice and occupancy derivatives.
+  /// Parameters of a site, with its zero-based index:
+  /// - x, y and z, the Cartesian position.
+  /// - uiso, which changes U11, U22 and U33 together, and the elements
+  ///   u11, u22, u33, u12, u13 and u23 of the Cartesian tensor. Use uiso
+  ///   for an isotropic site. Unless the peak width is constant, these
+  ///   need a positive definite displacement tensor at the site.
+  /// - occupancy.
   ///
-  /// Atomic and periodic adapters support all site parameters. With crystal
-  /// symmetry expansion, only uiso and occupancy are available per site.
-  /// They vary all symmetry positions of the indexed site in the asymmetric
-  /// unit together. Lattice parameters require a periodic or crystal source
-  /// and, with symmetry expansion, all sites isotropic. nosymmetry disables
-  /// expansion but keeps the source lattice. nometa does not change
-  /// availability.
+  /// Except for the envelope parameters, the derivatives belong to the
+  /// structure of the last eval(): call eval() first, and again after
+  /// changing the structure or the calculator. They need the Gaussian or
+  /// cropped Gaussian peak profile and the Jeong, Debye-Waller or constant
+  /// peak width model. In a crystal with symmetry operations the site
+  /// parameters are uiso and occupancy, which apply to all symmetry copies
+  /// of the site, and lattice derivatives need isotropic sites.
   ///
-  /// Leaves the value and evaluator unchanged. Throws std::invalid_argument
-  /// naming the parameter and reason if any derivative is unavailable.
+  /// Throws std::invalid_argument naming the parameter and the reason if a
+  /// derivative is not available.
   std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);
 
   /// PDF on an r-range extended for termination ripples
