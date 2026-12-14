@@ -61,6 +61,7 @@ const QuantityType& PairQuantity::eval(StructureAdapterPtr stru) {
 }
 
 void PairQuantity::setStructure(StructureAdapterPtr stru) {
+  mevaluator->invalidate();
   mstructure = stru.get() ? stru : emptyStructureAdapter();
   this->updateMaskData();
   this->resetValue();
@@ -80,6 +81,7 @@ void PairQuantity::mergeParallelData(const string& pdata, int ncpu) {
     throw runtime_error(emsg);
   }
   this->executeParallelMerge(pdata);
+  mevaluator->invalidate();
   ++mmergedvaluescount;
   if (mmergedvaluescount == ncpu) this->finishValue();
 }
@@ -285,6 +287,22 @@ const kernels::CalculationKernel& PairQuantity::preparePairSum(
   args.workspace = state.workspaceFor(kernel);
   args.out = mvalue.data();
   return kernel;
+}
+
+// Copies can share the immutable snapshot, but not working buffers.
+PairQuantity::AllPairsState& PairQuantity::AllPairsState::operator=(
+  const AllPairsState& other) {
+  if (this == &other) return *this;
+  ondevice = other.ondevice;
+  pairs = other.pairs;
+  peaks = other.peaks;
+  const auto snapshot = other.pairsum ? other.pairsum->evaluated : nullptr;
+  pairsum.reset();
+  if (snapshot) {
+    pairsum = std::make_shared<kernels::PairSumState>();
+    pairsum->evaluated = snapshot;
+  }
+  return *this;
 }
 
 void PairQuantity::AllPairsState::record(kernels::PairSumStats stats,

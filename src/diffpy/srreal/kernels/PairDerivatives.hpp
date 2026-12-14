@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <numbers>
+#include <span>
 
 #include <diffpy/srreal/Lattice.hpp>
 #include <diffpy/srreal/kernels/PairGeometry.hpp>
@@ -21,6 +22,29 @@
 namespace diffpy {
 namespace srreal {
 namespace kernels {
+
+struct WidthGradient;
+
+/// One output column. Site parameters affect only pairs with that site.
+struct PDFDerivativeColumn {
+  enum Kind { Width } kind;
+  int site = -1;
+  /// Position axis, tensor index (xx, yy, zz, xy, xz, yz) or lattice parameter.
+  int component = 0;
+  double WidthGradient::* width = nullptr;
+  R3::Matrix lattice;
+  double* row = nullptr;
+};
+
+void pdfDerivativeSum(const PDFPairSumArgs&,
+                      std::span<const PDFDerivativeColumn>);
+
+/// Pair geometry before reducing the direction and the two displacements.
+struct PairDetail : Pair {
+  int pos1;
+  R3::Vector r;
+  double msd0, msd1;
+};
 
 /// FWHM and its partial derivatives for one pair.
 struct WidthGradient {

@@ -25,9 +25,6 @@ namespace kernels {
 
 namespace {
 
-// Each worker groups a bounded number of pairs before running the SIMD
-// windows. Symmetric structures often need only a few distinct windows.
-constexpr long long GROUP_BATCH = 65536;
 constexpr long long PAIRS_PER_WORKER = 8192;
 
 int workerCount(long long pairs) {

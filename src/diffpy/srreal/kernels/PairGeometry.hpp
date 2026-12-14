@@ -14,6 +14,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <type_traits>
 
 #include <diffpy/srreal/kernels/CalculationKernelImpl.hpp>
 
@@ -98,9 +99,11 @@ struct ClusterPair {
   }
 };
 
-DIFFPY_HOST_DEVICE inline Pair pairAt(const PairGeometryArgs& g, long long k,
-                                      ClusterPair cluster) {
-  Pair rv{};
+/// Derivatives also need the vector and the two separate projections.
+template <class Result = Pair>
+DIFFPY_HOST_DEVICE inline Result pairAt(const PairGeometryArgs& g, long long k,
+                                        ClusterPair cluster) {
+  Result rv{};
   int p1 = cluster.site1;
   rv.site0 = cluster.site0;
   double tx = 0.0, ty = 0.0, tz = 0.0;
@@ -121,9 +124,17 @@ DIFFPY_HOST_DEVICE inline Pair pairAt(const PairGeometryArgs& g, long long k,
   rv.dist = sqrt(rx * rx + ry * ry + rz * rz);
   rv.ok = !(rv.dist < g.rmin || rv.dist > g.rmax || rv.dist <= g.zeroeps);
   if (!rv.ok) return rv;
-  rv.msd =
-    siteMSD(g.siteuij + 6LL * rv.site0, rx, ry, rz, g.anisotropy[rv.site0]) +
+  const double msd0 =
+    siteMSD(g.siteuij + 6LL * rv.site0, rx, ry, rz, g.anisotropy[rv.site0]);
+  const double msd1 =
     siteMSD(g.posuij + 6LL * p1, rx, ry, rz, g.anisotropy[rv.site1]);
+  rv.msd = msd0 + msd1;
+  if constexpr (!std::is_same_v<Result, Pair>) {
+    rv.pos1 = p1;
+    rv.r = {rx, ry, rz};
+    rv.msd0 = msd0;
+    rv.msd1 = msd1;
+  }
   const unsigned m = g.multiplicity[rv.site0];
   rv.weight = (g.translations && rv.site0 == rv.site1) ? m : 2 * m;
   return rv;

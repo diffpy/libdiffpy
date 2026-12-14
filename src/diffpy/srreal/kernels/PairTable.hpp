@@ -54,6 +54,8 @@ class DLL_EXPORT PairTable {
   /// PeriodicStructureAdapter and CrystalStructureAdapter, not of classes
   /// derived from them, also within the nometa and nosymmetry wrappers.
   static bool supports(const StructureAdapter& stru);
+  /// Compare the sites in order, including lattice and symmetry.
+  static bool matches(const StructureAdapter&, const StructureAdapter&);
 
   /// Number of searches for the pairs of periodic structures so far.
   int countSearches() const { return msearches; }
@@ -133,10 +135,14 @@ class DLL_EXPORT PairTable {
   Geometry mgeometry;
 };
 
+// Bound the number of pairs grouped before running the windows.
+constexpr long long GROUP_BATCH = 65536;
+
 /// Sums of the scales of the pairs that have the same distance and width.
 ///
 /// Even adjacent floating-point values can straddle a peak or Debye cutoff.
-class PairGroups {
+template <class Scale>
+class PairGroupsT {
  public:
   struct Group {
     double dist;
@@ -145,7 +151,7 @@ class PairGroups {
     /// example by their scattering factors.
     std::int64_t tag;
     /// Sum of the scales of the pairs.
-    double scale;
+    Scale scale;
     /// Multiplicity scale of a single Debye pair, before its precision cutoff.
     unsigned weight;
   };
@@ -155,7 +161,7 @@ class PairGroups {
     mslots.assign(mslots.size(), -1);
   }
 
-  void add(double dist, double width, std::int64_t tag, double scale,
+  void add(double dist, double width, std::int64_t tag, Scale scale,
            unsigned weight = 1) {
     const std::uint64_t kd = key(dist);
     const std::uint64_t kw = key(width);
@@ -207,6 +213,8 @@ class PairGroups {
   std::vector<int> mslots;
 };
 
+using PairGroups = PairGroupsT<double>;
+
 /// Peak width of the built-in models from the values of a bond.
 bool assignPairWidth(PairWidthArgs&, const PeakWidthModel&);
 
@@ -217,6 +225,8 @@ void addProfilePeak(const PeakProfile&, double* out, int npts, int rlosteps,
 /// What a calculator keeps for its sums over all pairs.
 struct PairSumState {
   PairTable table;
+  /// Immutable source for checking derivatives after in-place edits.
+  StructureAdapterConstPtr evaluated;
   PairSumWorkspace* workspaceFor(const CalculationKernel& kernel);
 
  private:

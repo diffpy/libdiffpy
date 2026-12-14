@@ -19,6 +19,10 @@
 #ifndef PDFCALCULATOR_HPP_INCLUDED
 #define PDFCALCULATOR_HPP_INCLUDED
 
+#include <span>
+#include <string>
+#include <vector>
+
 #include <diffpy/srreal/PairQuantity.hpp>
 #include <diffpy/srreal/PeakProfile.hpp>
 #include <diffpy/srreal/PeakWidthModel.hpp>
@@ -30,6 +34,17 @@
 
 namespace diffpy {
 namespace srreal {
+
+namespace kernels {
+struct PDFPairSumArgs;
+struct PDFDerivativeColumn;
+}  // namespace kernels
+
+/// A parameter with respect to which PDFCalculator differentiates the PDF.
+struct PDFParameter {
+  std::string name;
+  int site = -1;  // site index for parameters of one site, -1 otherwise
+};
 
 class DLL_EXPORT PDFCalculator : public PairQuantity,
                                  public PeakWidthModelOwner,
@@ -47,6 +62,19 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   QuantityType getRDF() const;
   QuantityType getRDFperR() const;
   QuantityType getF() const;
+
+  /// Whether an analytic derivative is available for the last eval().
+  /// The Jeong model supports delta1, delta2, qbroad and qbroad_seperable.
+  /// The constant model supports width. All use site = -1.
+  bool hasPDFDerivative(const PDFParameter&) const noexcept;
+  /// Derivatives of getPDF() on getRgrid(), in the order requested.
+  /// Returns one array per parameter, including repeated parameters.
+  /// Requires a current, unpartitioned evaluation on a supported structure
+  /// with a Gaussian or cropped Gaussian profile. Re-evaluate after changing
+  /// the structure, including in-place edits, evaluator or partition.
+  /// Leaves the value and evaluator unchanged. Throws std::invalid_argument
+  /// naming the parameter and reason if any derivative is unavailable.
+  std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);
 
   /// PDF on an r-range extended for termination ripples
   QuantityType getExtendedPDF() const;
@@ -120,6 +148,14 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
 
  private:
   // methods - calculation specific
+  const char* configurePDFPairSum(kernels::PDFPairSumArgs&) const;
+  void configurePDFDerivatives(kernels::PDFPairSumArgs&,
+                               std::span<const PDFParameter>,
+                               std::span<kernels::PDFDerivativeColumn>) const;
+  QuantityType extendedRDF(std::span<const double> sum) const;
+  QuantityType extendedRDFperR(std::span<const double> sum,
+                               const QuantityType& rgrid) const;
+  QuantityType filterQRange(QuantityType pdf) const;
   /// complete lower bound extension of the calculated grid
   double rcalclo() const;
   /// complete upper bound extension of the calculated grid

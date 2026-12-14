@@ -28,7 +28,7 @@
 #include <diffpy/srreal/PairQuantity.hpp>
 #include <diffpy/srreal/BondCalculator.hpp>
 #include <diffpy/srreal/StructureDifference.hpp>
-#include <diffpy/srreal/kernels/CalculationKernelImpl.hpp>
+#include <diffpy/srreal/kernels/PairTable.hpp>
 
 using namespace std;
 
@@ -84,8 +84,6 @@ void PQEvaluatorBasic::validate(PairQuantity& pq) const { return; }
 void PQEvaluatorBasic::updateValue(PairQuantity& pq, StructureAdapterPtr stru) {
   mtypeused = BASIC;
   maddedallpairs = false;
-  // The value is not valid until this update completes.
-  mvalue_ticker = eventticker::EventTicker();
   pq.setStructure(stru);
   // A batch covers the complete half sum of an unpartitioned evaluation.
   pq.mallpairs.ondevice = false;
@@ -139,6 +137,7 @@ void PQEvaluatorBasic::setupParallelRun(int cpuindex, int ncpu) {
     const char* emsg = "Number of CPU ncpu must be at least 1.";
     throw invalid_argument(emsg);
   }
+  if (mcpuindex != cpuindex || mncpu != ncpu) this->invalidate();
   mcpuindex = cpuindex;
   mncpu = ncpu;
 }
@@ -179,6 +178,8 @@ void PQEvaluatorOptimized::updateValue(PairQuantity& pq,
   // Remove contributions from the extra sites in the old structure
   assert(sd.stru0 == mlast_structure);
   // The value belongs to no structure until this update completes.
+  const auto previous = mvalue_ticker;
+  this->invalidate();
   const StructureAdapterPtr last_structure = mlast_structure;
   mlast_structure.reset();
   // loop counter
@@ -227,9 +228,9 @@ void PQEvaluatorOptimized::updateValue(PairQuantity& pq,
   pq.stashPartialValue();
   // Fall back to a full calculation if assigning the new structure
   // changes the calculator's configuration ticker.
-  assert(pq.ticker() < mvalue_ticker);
+  assert(pq.ticker() < previous);
   pq.setStructure(sd.stru1);
-  if (pq.ticker() >= mvalue_ticker) {
+  if (pq.ticker() >= previous) {
     return this->updateValueCompletely(pq, stru);
   }
   pq.restorePartialValue();
@@ -271,6 +272,8 @@ void PQEvaluatorOptimized::updateValue(PairQuantity& pq,
     sd.diffmethod == StructureDifference::Method::SIDEBYSIDE &&
     sd.pop0.empty() && sd.add1.empty();
   mlast_structure = sameorder ? last_structure : pq.getStructure()->clone();
+  if (maddedallpairs && pq.mallpairs.pairsum)
+    pq.mallpairs.pairsum->evaluated = mlast_structure;
   mvalue_ticker.click();
 }
 
@@ -279,6 +282,8 @@ void PQEvaluatorOptimized::updateValueCompletely(PairQuantity& pq,
   mlast_structure.reset();
   this->PQEvaluatorBasic::updateValue(pq, stru);
   mlast_structure = pq.getStructure()->clone();
+  if (maddedallpairs && pq.mallpairs.pairsum)
+    pq.mallpairs.pairsum->evaluated = mlast_structure;
   mlastkernel = &kernels::activeCalculationKernel();
 }
 
@@ -425,7 +430,7 @@ PQEvaluatorPtr createPQEvaluator(PQEvaluatorType pqtp, PQEvaluatorPtr pqevsrc) {
     rv->mconfigflags = pqevsrc->mconfigflags;
     rv->mcpuindex = pqevsrc->mcpuindex;
     rv->mncpu = pqevsrc->mncpu;
-    rv->mvalue_ticker = pqevsrc->mvalue_ticker;
+    if (pqtp == pqevsrc->typeint()) rv->mvalue_ticker = pqevsrc->mvalue_ticker;
     rv->mtypeused = pqevsrc->mtypeused;
     rv->maddedallpairs = pqevsrc->maddedallpairs;
   }

@@ -79,6 +79,25 @@ bool PairTable::supports(const StructureAdapter& stru) {
   return v.periodic;
 }
 
+// The evaluator's diff can sort sites and allocate two index lists. Here
+// even a permutation invalidates the scattering factors by site.
+bool PairTable::matches(const StructureAdapter& a, const StructureAdapter& b) {
+  const auto x = view(a), y = view(b);
+  if (x.hasTranslations() != y.hasTranslations() ||
+      typeid(*x.source) != typeid(*y.source))
+    return false;
+  if (typeid(*x.source) == typeid(CrystalStructureAdapter)) {
+    const auto& c = static_cast<const CrystalStructureAdapter&>(*x.source);
+    const auto& d = static_cast<const CrystalStructureAdapter&>(*y.source);
+    return c == d && c.getSymmetryPrecision() == d.getSymmetryPrecision();
+  }
+  if (x.periodic) return *x.periodic == *y.periodic;
+  if (typeid(*x.source) == typeid(AtomicStructureAdapter))
+    return static_cast<const AtomicStructureAdapter&>(*x.source) ==
+           static_cast<const AtomicStructureAdapter&>(*y.source);
+  return !a.countSites() && !b.countSites();
+}
+
 // Positions, translations and pairs of the structure for the range.
 
 void PairTable::preparePeriodic(const PeriodicStructureAdapter& stru,
