@@ -81,6 +81,7 @@ const std::vector<const CalculationKernel*>& cudaKernels() {
     static const CalculationKernel doubles = {
       "cuda",
       cpu.gaussianWindow,
+      cpu.gaussianPolyWindow,
       cpu.debyeSum,
       cpu.bondCandidates,
       kernels::cudaPDFPairSum,
@@ -91,6 +92,7 @@ const std::vector<const CalculationKernel*>& cudaKernels() {
     static const CalculationKernel mixed = {
       "cuda-mixed",
       cpu.gaussianWindow,
+      cpu.gaussianPolyWindow,
       cpu.debyeSum,
       cpu.bondCandidates,
       kernels::cudaPDFPairSumMixed,

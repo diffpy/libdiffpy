@@ -48,6 +48,15 @@ struct GaussianWindowArgs {
   double halfboundrel;
 };
 
+/// Add a Gaussian peak times a quadratic for a PDF derivative.
+///
+/// For each i in [ilo, ihi), with x, G and the cutoff as in GaussianWindowArgs:
+///     out[i] += scale * G(x, fwhm) * (x / dist + 1) * (c0 + c1*x + c2*x*x)
+/// Nothing is added for fwhm <= 0.
+struct GaussianPolyWindowArgs : GaussianWindowArgs {
+  double c0, c1, c2;
+};
+
 /// Add count equal pairs to the BaseDebyeSum F(Q) array.
 ///
 /// For kq = kqlo, kqlo + 1, ... while kq < kqhi:
@@ -199,12 +208,14 @@ struct DebyePairSumArgs : PairSumArgs {
 };
 
 using GaussianWindow = void (*)(const GaussianWindowArgs&);
+using GaussianPolyWindow = void (*)(const GaussianPolyWindowArgs&);
 using DebyeSum = void (*)(const DebyeSumArgs&);
 
 struct CalculationKernel {
   /// Name for setCalculationKernel, a string literal.
   const char* name;
   GaussianWindow gaussianWindow;
+  GaussianPolyWindow gaussianPolyWindow;
   DebyeSum debyeSum;
   int (*bondCandidates)(const BondCandidatesArgs&);
   // Sums over all pairs of a structure.
@@ -222,6 +233,7 @@ DLL_EXPORT const CalculationKernel& activeCalculationKernel();
 /// kernel when the active kernel is on a device.
 const CalculationKernel& pairSumKernel(bool cpuOnly);
 
+void gaussianPolyWindowScalar(const GaussianPolyWindowArgs&);
 PairSumStats cpuPDFPairSum(const PDFPairSumArgs&, GaussianWindow);
 PairSumStats cpuDebyePairSum(const DebyePairSumArgs&, DebyeSum);
 PairSumWorkspace* makeCPUWorkspace();
@@ -240,6 +252,7 @@ constexpr CalculationKernel makeCPUKernel(
   const char* name, int (*candidates)(const BondCandidatesArgs&)) {
   return {name,
           Gaussian,
+          gaussianPolyWindowScalar,
           Debye,
           candidates,
           [](const PDFPairSumArgs& a) { return cpuPDFPairSum(a, Gaussian); },
