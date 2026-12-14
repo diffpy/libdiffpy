@@ -27,12 +27,13 @@ struct WidthGradient;
 
 /// One output column. Site parameters affect only pairs with that site.
 struct PDFDerivativeColumn {
-  enum Kind { Width } kind;
+  enum Kind { Width, Uiso, Uij, Position, Lattice } kind;
   int site = -1;
   /// Position axis, tensor index (xx, yy, zz, xy, xz, yz) or lattice parameter.
   int component = 0;
   double WidthGradient::* width = nullptr;
   R3::Matrix lattice;
+  double slope = 0.0;
   double* row = nullptr;
 };
 
@@ -45,6 +46,23 @@ struct PairDetail : Pair {
   R3::Vector r;
   double msd0, msd1;
 };
+
+/// Gradient with respect to the pair vector. Only the transverse part of
+/// U*u changes the projection of an anisotropic tensor along the bond.
+inline R3::Vector msdGradient(const PairGeometryArgs& g, const PairDetail& p,
+                              const R3::Vector& u) {
+  auto transverse = [&](const double* U, double msd) {
+    const R3::Vector Uu(U[0] * u[0] + U[3] * u[1] + U[4] * u[2],
+                        U[3] * u[0] + U[1] * u[1] + U[5] * u[2],
+                        U[4] * u[0] + U[5] * u[1] + U[2] * u[2]);
+    return Uu - msd * u;
+  };
+  R3::Vector rv;
+  if (g.anisotropy[p.site0])
+    rv += transverse(g.siteuij + 6LL * p.site0, p.msd0);
+  if (g.anisotropy[p.site1]) rv += transverse(g.posuij + 6LL * p.pos1, p.msd1);
+  return (2 / p.dist) * rv;
+}
 
 /// FWHM and its partial derivatives for one pair.
 struct WidthGradient {

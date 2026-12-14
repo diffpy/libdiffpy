@@ -14,11 +14,13 @@
  *****************************************************************************/
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -47,6 +49,11 @@ const double KERNEL_TOLERANCE = 1e-12;
 const double FD_TOLERANCE = 1e-7;
 const Parameters JEONG = {
   {"delta1"}, {"delta2"}, {"qbroad"}, {"qbroad_seperable"}};
+const std::vector<std::string> DISPLACEMENTS = {"uiso", "u11", "u22", "u33",
+                                                "u12",  "u13", "u23"};
+const std::vector<std::string> POSITIONS = {"x", "y", "z"};
+const Parameters LATTICE = {{"a"},     {"b"},    {"c"},
+                            {"alpha"}, {"beta"}, {"gamma"}};
 
 void setupJeong(PDFCalculator& calc) {
   // Keep the range off pair shells and the moving tails below FD precision.
@@ -117,14 +124,48 @@ PeriodicStructureAdapterPtr mixedSites() {
   return s;
 }
 
+PeriodicStructureAdapterPtr singleSite() {
+  auto s = loadPeriodic("CaTiO3.stru");
+  s->erase(s->begin() + 1, s->end());
+  REQUIRE(s->countSites() == 1);
+  return s;
+}
+
+Parameters siteParameters(const std::vector<std::string>& names, int first,
+                          int second) {
+  Parameters rv;
+  for (int i : {first, second})
+    for (const auto& name : names) rv.push_back({name, i});
+  return rv;
+}
+
+using Form = std::pair<std::string, StructureAdapterPtr>;
+
+std::vector<Form> siteForms(const PeriodicStructureAdapterPtr& s) {
+  return {{"cluster", asCluster(*s)},
+          {"nometa", nometa(s)},
+          {"nosymmetry", nosymmetry(s)},
+          {"wrapped crystal", nometa(nosymmetry(asCrystal(*s)))}};
+}
+
+// Perturb the source of a clone, keeping its wrappers and symmetry operations.
+AtomicStructureAdapter& sourceSites(StructureAdapter& s) {
+  if (auto* nm = dynamic_cast<NoMetaStructureAdapter*>(&s))
+    return sourceSites(*nm->getSourceStructure());
+  if (auto* ns = dynamic_cast<NoSymmetryStructureAdapter*>(&s))
+    return sourceSites(*ns->getSourceStructure());
+  return dynamic_cast<AtomicStructureAdapter&>(s);
+}
+
 // A fresh calculator avoids sharing models between the two perturbations.
 QuantityType centralDifference(const StructureAdapterPtr& s,
                                const PDFSetup& setup, double h, auto shift) {
   auto pdfAt = [&](double step) {
     PDFCalculator other;
     setup(other);
-    shift(other, step);
-    other.eval(s);
+    auto copy = s->clone();
+    shift(other, sourceSites(*copy), step);
+    other.eval(copy);
     return other.getPDF();
   };
   auto plus = pdfAt(h);
@@ -135,9 +176,55 @@ QuantityType centralDifference(const StructureAdapterPtr& s,
   return plus;
 }
 
+using Cell = std::array<double, 6>;
+
+Cell cellOf(const PeriodicStructureAdapter& s) {
+  const auto& l = s.getLattice();
+  return {l.a(), l.b(), l.c(), l.alpha(), l.beta(), l.gamma()};
+}
+
+void changeCell(PeriodicStructureAdapter& s, const Cell& cell) {
+  // Convert positions alone so the Cartesian displacement tensors stay fixed.
+  for (auto& a : s) a.xyz_cartn = s.getLattice().fractional(a.xyz_cartn);
+  s.setLatPar(cell[0], cell[1], cell[2], cell[3], cell[4], cell[5]);
+  for (auto& a : s) a.xyz_cartn = s.getLattice().cartesian(a.xyz_cartn);
+}
+
+PeriodicStructureAdapterPtr triclinic() {
+  auto s = mixedSites();
+  changeCell(*s, {5.24, 5.82, 7.31, 81, 102, 74});
+  return s;
+}
+
+void shiftParameter(AtomicStructureAdapter& s, const PDFParameter& p,
+                    double h) {
+  if (p.site == -1) {
+    auto& periodic = dynamic_cast<PeriodicStructureAdapter&>(s);
+    auto cell = cellOf(periodic);
+    const auto it = std::ranges::find(LATTICE, p.name, &PDFParameter::name);
+    REQUIRE(it != LATTICE.end());
+    cell[it - LATTICE.begin()] += h;
+    changeCell(periodic, cell);
+    return;
+  }
+  if (p.name.size() == 1) {
+    s[p.site].xyz_cartn[p.name[0] - 'x'] += h;
+    return;
+  }
+  auto& u = s[p.site].uij_cartn;
+  if (p.name == "uiso") {
+    u += h * R3::identity();
+  } else {
+    const int i = p.name[1] - '1', j = p.name[2] - '1';
+    u(i, j) += h;
+    if (i != j) u(j, i) += h;
+  }
+}
+
 void checkDerivatives(const StructureAdapterPtr& s,
                       const Parameters& parameters,
-                      const PDFSetup& setup = setupJeong) {
+                      const PDFSetup& setup = setupJeong,
+                      bool zeroAngles = false) {
   PDFCalculator calc;
   setup(calc);
   calc.eval(s);
@@ -147,15 +234,38 @@ void checkDerivatives(const StructureAdapterPtr& s,
   for (size_t i = 0; i < rows.size(); ++i) {
     const auto& p = parameters[i];
     INFO("parameter " << p.name << ", site " << p.site);
-    const double h = 5e-5 * std::min(1.0, std::abs(calc.getDoubleAttr(p.name)));
-    const auto fd =
-      centralDifference(s, setup, h, [&](auto& other, double step) {
-        other.setDoubleAttr(p.name, calc.getDoubleAttr(p.name) + step);
+    const bool width = p.site == -1 && calc.hasDoubleAttr(p.name);
+    const bool angle = !width && p.site == -1 && p.name.size() > 1;
+    double h = p.name[0] == 'u' ? 2e-7 : 3e-6;
+    if (angle) h = 4e-5;
+    if (width) h = 5e-5 * std::min(1.0, std::abs(calc.getDoubleAttr(p.name)));
+    const auto fd = centralDifference(
+      s, setup, h, [&](auto& other, auto& source, double step) {
+        if (width)
+          other.setDoubleAttr(p.name, calc.getDoubleAttr(p.name) + step);
+        else
+          shiftParameter(source, p, step);
       });
     REQUIRE(fd.size() == calc.getRgrid().size());
-    REQUIRE(std::ranges::any_of(rows[i], [](double x) { return x != 0.0; }));
-    checkFD(p.name, rows[i], fd);
+    if (angle && zeroAngles) {
+      // The reference vanishes by symmetry. Bound the absolute errors.
+      const QuantityType zero(fd.size(), 0.0);
+      CHECK(maxRelativeError(rows[i], zero, 1.0) <= 1e-12);
+      CHECK(maxRelativeError(rows[i], fd, 1.0) <= 1e-8);
+    } else if (p.name[0] == 'u' && p.name != "uiso" && p.name != "u11" &&
+               !s->siteAnisotropy(p.site)) {
+      CHECK(fd == QuantityType(fd.size(), 0.0));
+      CHECK(rows[i] == fd);
+    } else {
+      REQUIRE(std::ranges::any_of(rows[i], [](double x) { return x != 0.0; }));
+      checkFD(p.name, rows[i], fd);
+    }
   }
+}
+
+void addScaled(QuantityType& sum, const QuantityType& row, double scale) {
+  REQUIRE(sum.size() == row.size());
+  for (size_t i = 0; i < row.size(); ++i) sum[i] += scale * row[i];
 }
 
 void checkUnavailable(PDFCalculator& calc, const PDFParameter& p,
@@ -180,6 +290,257 @@ TEST_CASE("TestPDFDerivatives::test_jeong", "[PDFDerivatives]") {
     INFO(name);
     checkDerivatives(stru, JEONG);
   }
+}
+
+TEST_CASE("TestPDFDerivatives::test_displacements", "[PDFDerivatives]") {
+  const auto s = mixedSites();
+  const auto params = siteParameters(DISPLACEMENTS, 0, 5);
+  checkDerivatives(s, params);
+  checkDerivatives(s, params, setupDebyeWaller);
+  for (const auto& [name, form] : siteForms(s)) {
+    INFO(name);
+    checkDerivatives(form, params);
+  }
+  checkDerivatives(singleSite(), {{"uiso", 0}, {"u11", 0}});
+  PDFCalculator calc;
+  setupConstant(calc);
+  calc.eval(s);
+  for (const auto& p : params) REQUIRE(calc.hasPDFDerivative(p));
+  const QuantityType zero(calc.getRgrid().size(), 0.0);
+  for (const auto& row : calc.getPDFDerivatives(params)) CHECK(row == zero);
+}
+
+TEST_CASE("TestPDFDerivatives::test_crystal_displacements",
+          "[PDFDerivatives]") {
+  const auto crystal = asCrystal(*loadPeriodic("CaTiO3.stru"));
+  Parameters params;
+  for (int i = 0; i < crystal->countSites(); ++i) params.push_back({"uiso", i});
+  checkDerivatives(crystal, params);
+  PDFCalculator calc;
+  setupJeong(calc);
+  for (const auto& form : {StructureAdapterPtr(crystal), nometa(crystal)}) {
+    calc.eval(form);
+    for (const auto& name : DISPLACEMENTS)
+      if (name != "uiso")
+        checkUnavailable(calc, {name, 0}, "symmetry expansion");
+  }
+}
+
+TEST_CASE("TestPDFDerivatives::test_tied_uiso", "[PDFDerivatives]") {
+  const auto s = mixedSites();
+  PDFCalculator calc;
+  setupJeong(calc);
+  calc.eval(s);
+  Parameters params;
+  for (int i = 0; i < s->countSites(); ++i) params.push_back({"uiso", i});
+  QuantityType sum(calc.getRgrid().size(), 0.0);
+  for (const auto& row : calc.getPDFDerivatives(params))
+    addScaled(sum, row, 1.0);
+  auto fd =
+    centralDifference(s, setupJeong, 2e-7, [](auto&, auto& source, double h) {
+      for (auto& atom : source) atom.uij_cartn += h * R3::identity();
+    });
+  checkFD("tied_uiso", sum, fd);
+}
+
+TEST_CASE("TestPDFDerivatives::test_positions", "[PDFDerivatives]") {
+  const auto s = mixedSites();
+  const auto params = siteParameters(POSITIONS, 0, 5);
+  checkDerivatives(s, params);
+  for (const auto& [name, setup] : MOTION_CASES) {
+    INFO(name);
+    checkDerivatives(s, params, setup);
+  }
+  for (const auto& [name, form] : siteForms(s)) {
+    INFO(name);
+    checkDerivatives(form, params);
+  }
+  const auto alpha = loadPeriodic("alpha_K2Bi8Se13.stru");
+  checkDerivatives(alpha, siteParameters(POSITIONS, 0, 2));
+
+  PDFCalculator calc;
+  setupJeong(calc);
+  calc.eval(asCrystal(*s));
+  for (const auto& name : POSITIONS)
+    checkUnavailable(calc, {name, 0}, "symmetry expansion");
+}
+
+TEST_CASE("TestPDFDerivatives::test_translation", "[PDFDerivatives]") {
+  const auto s = mixedSites();
+  PDFCalculator calc;
+  setupJeong(calc);
+  calc.eval(s);
+  for (const auto& axis : POSITIONS) {
+    INFO(axis);
+    Parameters params;
+    for (int i = 0; i < s->countSites(); ++i) params.push_back({axis, i});
+    const QuantityType zero(calc.getRgrid().size(), 0.0);
+    QuantityType sum(zero);
+    double largest = 0;
+    for (const auto& row : calc.getPDFDerivatives(params)) {
+      addScaled(sum, row, 1.0);
+      for (double x : row) largest = std::max(largest, std::abs(x));
+    }
+    REQUIRE(largest > 0.0);
+    CHECK(maxRelativeError(sum, zero, largest) <= KERNEL_TOLERANCE);
+  }
+  calc.eval(singleSite());
+  const auto rows = calc.getPDFDerivatives({{"x", 0}, {"y", 0}, {"z", 0}});
+  REQUIRE(rows.size() == 3);
+  for (const auto& row : rows)
+    CHECK(row == QuantityType(calc.getRgrid().size(), 0.0));
+}
+
+TEST_CASE("TestPDFDerivatives::test_lattice", "[PDFDerivatives]") {
+  const auto general = triclinic();
+  checkDerivatives(general, LATTICE);
+  checkDerivatives(nometa(general), LATTICE);
+  checkDerivatives(nosymmetry(general), LATTICE);
+  checkDerivatives(general, LATTICE, [](PDFCalculator& c) {
+    setupJeong(c);
+    c.setQmin(0.9);
+    c.setQmax(23);
+    c.setPairMask(0, PairQuantity::ALLATOMSINT, false);
+  });
+  const auto s = loadPeriodic("CaTiO3.stru");
+  const auto displaced = mixedSites();
+  for (const auto& [name, setup] : MOTION_CASES) {
+    INFO(name);
+    checkDerivatives(s, LATTICE, setup, true);
+    checkDerivatives(displaced, {{"alpha"}, {"beta"}, {"gamma"}}, setup);
+  }
+}
+
+TEST_CASE("TestPDFDerivatives::test_crystal_lattice", "[PDFDerivatives]") {
+  const auto crystal = asCrystal(*mixedSites());
+  PDFCalculator calc;
+  setupJeong(calc);
+  calc.eval(crystal);
+  for (const auto& p : LATTICE) checkUnavailable(calc, p, "isotropic sites");
+  checkDerivatives(nometa(nosymmetry(crystal)), LATTICE);
+  for (auto& atom : *crystal) makeIsotropic(atom);
+  checkDerivatives(crystal, LATTICE);
+}
+
+TEST_CASE("TestPDFDerivatives::test_threefold", "[PDFDerivatives]") {
+  auto s = std::make_shared<CrystalStructureAdapter>();
+  s->setLatPar(5, 5, 7, 90, 90, 120);
+  Atom a;
+  a.atomtype = "Ni";
+  a.xyz_cartn = s->getLattice().cartesian(R3::Vector(0.15, 0.26, 0.31));
+  a.uij_cartn = 0.01 * R3::identity();
+  s->append(a);
+  const R3::Matrix rot(0, -1, 0, 1, -1, 0, 0, 0, 1);
+  for (const auto& r : {R3::identity(), rot, R3::prod(rot, rot)})
+    s->addSymOp(r, R3::zerovector);
+  checkDerivatives(s, {{"gamma"}, {"uiso", 0}});
+  PDFCalculator c;
+  c.eval(s);
+  s->clearSymOps();
+  checkUnavailable(c, {"gamma"}, "eval()");
+}
+
+TEST_CASE("TestPDFDerivatives::test_lattice_baseline", "[PDFDerivatives]") {
+  const auto s = triclinic();
+  auto setup = [](PDFCalculator& c) {
+    setupJeong(c);
+    c.setDoubleAttr("qdamp", 0.08);
+    c.setDoubleAttr("scale", 1.7);
+    c.setTypeMask("Ti4+", "O2-", false);
+  };
+  auto setupZero = [&](PDFCalculator& c) {
+    setup(c);
+    c.setBaselineByType("zero");
+  };
+  checkDerivatives(s, LATTICE, setupZero);
+  PDFCalculator linear, zero;
+  setup(linear);
+  setupZero(zero);
+  linear.eval(s);
+  zero.eval(s);
+  const auto a = linear.getPDFDerivatives(LATTICE);
+  const auto b = zero.getPDFDerivatives(LATTICE);
+  const auto grid = linear.getRgrid();
+  const double slope = linear.getBaseline()->getDoubleAttr("slope");
+  // Independent traces from d log(volume) / dp.
+  const auto& l = s->getLattice();
+  const double ca = l.cosalpha(), cb = l.cosbeta(), cg = l.cosgamma();
+  const double k =
+    std::numbers::pi / (180 * l.volumeNormal() * l.volumeNormal());
+  const Cell trace = {1 / l.a(),
+                      1 / l.b(),
+                      1 / l.c(),
+                      k * l.sinalpha() * (ca - cb * cg),
+                      k * l.sinbeta() * (cb - ca * cg),
+                      k * l.singamma() * (cg - ca * cb)};
+  for (size_t i = 0; i < LATTICE.size(); ++i) {
+    INFO(LATTICE[i].name);
+    QuantityType diff = a[i];
+    addScaled(diff, b[i], -1);
+    QuantityType baseline = grid;
+    for (auto& y : baseline) y *= -slope * trace[i];
+    const auto expected = linear.applyEnvelopes(grid, baseline);
+    CHECK(maxRelativeError(diff, expected) <= KERNEL_TOLERANCE);
+  }
+}
+
+TEST_CASE("TestPDFDerivatives::test_cubic_scaling", "[PDFDerivatives]") {
+  const auto s = loadPeriodic("Ni.stru");
+  PDFCalculator calc;
+  setupJeong(calc);
+  calc.eval(s);
+  const auto rows = calc.getPDFDerivatives({{"a"}, {"b"}, {"c"}});
+  const auto cell = cellOf(*s);
+  QuantityType sum(calc.getRgrid().size(), 0.0);
+  for (int i = 0; i < 3; ++i) addScaled(sum, rows[i], cell[i]);
+  const auto fd =
+    centralDifference(s, setupJeong, 1e-6, [&](auto&, auto& source, double h) {
+      Cell scaled = cell;
+      for (int i = 0; i < 3; ++i) scaled[i] *= 1 + h;
+      changeCell(dynamic_cast<PeriodicStructureAdapter&>(source), scaled);
+    });
+  checkFD("cubic_scale", sum, fd);
+}
+
+TEST_CASE("TestPDFDerivatives::test_lengths_from_positions",
+          "[PDFDerivatives]") {
+  const auto s = mixedSites();
+  const auto cell = cellOf(*s);
+  PDFCalculator calc;
+  setupJeong(calc);
+  calc.eval(nosymmetry(s));
+  CHECK(calc.getBaseline()->getDoubleAttr("slope") == 0.0);
+  const auto lengths = calc.getPDFDerivatives({{"a"}, {"b"}, {"c"}});
+  for (int axis = 0; axis < 3; ++axis) {
+    INFO(POSITIONS[axis]);
+    Parameters params;
+    for (int i = 0; i < s->countSites(); ++i)
+      params.push_back({POSITIONS[axis], i});
+    const auto rows = calc.getPDFDerivatives(params);
+    QuantityType sum(calc.getRgrid().size(), 0.0);
+    for (int i = 0; i < s->countSites(); ++i)
+      addScaled(sum, rows[i], s->at(i).xyz_cartn[axis] / cell[axis]);
+    CHECK(maxRelativeError(sum, lengths[axis]) <= KERNEL_TOLERANCE);
+  }
+}
+
+TEST_CASE("TestPDFDerivatives::test_site_mask", "[PDFDerivatives]") {
+  const auto s = mixedSites();
+  auto setup = [](PDFCalculator& c) {
+    setupJeong(c);
+    c.setPairMask(0, PairQuantity::ALLATOMSINT, false);
+  };
+  PDFCalculator calc;
+  setup(calc);
+  calc.eval(s);
+  const auto rows = calc.getPDFDerivatives({{"uiso", 0}, {"u12", 0}, {"z", 0}});
+  REQUIRE(rows.size() == 3);
+  for (const auto& row : rows)
+    CHECK(row == QuantityType(calc.getRgrid().size(), 0.0));
+  checkDerivatives(
+    s,
+    {{"uiso", 5}, {"u11", 5}, {"y", 5}, {"uiso", 12}, {"u23", 12}, {"x", 12}},
+    setup);
 }
 
 namespace {
@@ -300,22 +661,32 @@ TEST_CASE("TestPDFDerivatives::test_fast_update", "[PDFDerivatives]") {
   });
 }
 
+TEST_CASE("TestPDFDerivatives::test_mixed_columns", "[PDFDerivatives]") {
+  const Parameters params = {{"y", 5},  {"delta2"}, {"u13", 0},
+                             {"gamma"}, {"x", 0},   {"uiso", 5},
+                             {"a"},     {"qbroad"}, {"u13", 0}};
+  checkUpdate(triclinic(), 0, params, withJeong([](auto& c) {
+                c.setQmax(22);
+                c.setDoubleAttr("qdamp", 0.03);
+              }));
+}
+
 TEST_CASE("TestPDFDerivatives::test_stale", "[PDFDerivatives]") {
   for (auto mode : {BASIC, OPTIMIZED, PQEvaluatorType::CHECK}) {
     PDFCalculator c;
     c.setEvaluatorType(mode);
     auto s = mixedSites();
     c.eval(s);
-    auto stale = [&] { checkUnavailable(c, {"delta1"}, "eval()"); };
+    auto stale = [&] { checkUnavailable(c, {"x", 0}, "eval()"); };
     s->at(0).xyz_cartn[0] += 0.01;
     stale();
     c.eval();
-    CHECK(c.hasPDFDerivative({"delta1"}));
+    CHECK(c.hasPDFDerivative({"x", 0}));
     std::swap(s->at(0), s->at(1));
     stale();
     std::swap(s->at(0), s->at(1));
     s->append(s->at(0));
-    stale();
+    checkUnavailable(c, {"x", s->countSites() - 1}, "eval()");
     s->erase(s->countSites() - 1);
     const auto pdf = c.getPDF();
     PDFCalculator copy(c);
@@ -367,9 +738,11 @@ TEST_CASE("TestPDFDerivatives::test_unavailable", "[PDFDerivatives]") {
   calc.eval(stru);
   CHECK(calc.hasPDFDerivative(p));
   checkUnavailable(calc, {"unknown"}, "unknown PDF parameter");
-  checkUnavailable(calc, {"x", 0}, "unknown PDF parameter");
-  checkUnavailable(calc, {"a"}, "unknown PDF parameter");
-  checkUnavailable(calc, {"delta1", 0}, "site index");
+  const int n = stru->countSites();
+  const Parameters invalid = {{"uiso", n}, {"u12", -2},   {"uiso"},
+                              {"x"},       {"y", n},      {"z", n},
+                              {"a", 0},    {"gamma", -2}, {"delta1", 0}};
+  for (const auto& p : invalid) checkUnavailable(calc, p, "site index");
   checkUnavailable(calc, {"width"}, "not an attribute");
   calc.setDoubleAttr("delta2", 1.2);
   checkUnavailable(calc, p, "eval()");
@@ -377,6 +750,11 @@ TEST_CASE("TestPDFDerivatives::test_unavailable", "[PDFDerivatives]") {
   CHECK(calc.hasPDFDerivative(p));
   calc.setupParallelRun(0, 2);
   checkUnavailable(calc, p, "parallel");
+
+  PDFCalculator atomic;
+  atomic.eval(asCluster(*stru));
+  for (const auto& parameter : LATTICE)
+    checkUnavailable(atomic, parameter, "no lattice");
 
   struct DerivedCalculator : PDFCalculator {};
   struct DerivedWidth : JeongPeakWidth {};

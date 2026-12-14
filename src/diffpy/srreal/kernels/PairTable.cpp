@@ -98,6 +98,17 @@ bool PairTable::matches(const StructureAdapter& a, const StructureAdapter& b) {
   return !a.countSites() && !b.countSites();
 }
 
+bool PairTable::usesSymmetry(const StructureAdapter& stru) {
+  const View v = view(stru);
+  return v.hasTranslations() &&
+         typeid(*v.source) == typeid(CrystalStructureAdapter);
+}
+
+const Lattice* PairTable::sourceLattice(const StructureAdapter& stru) {
+  const auto* periodic = view(stru).periodic;
+  return periodic ? &periodic->getLattice() : nullptr;
+}
+
 // Positions, translations and pairs of the structure for the range.
 
 void PairTable::preparePeriodic(const PeriodicStructureAdapter& stru,

@@ -3,8 +3,25 @@
 * After calling ``eval()``, use ``PDFCalculator::getPDFDerivatives`` to
   compute analytic derivatives of ``getPDF()`` on the same r-grid.
   Re-evaluate after editing the structure, switching evaluators or
-  changing the parallel partition.
-  The Jeong model supports ``delta1``, ``delta2``, ``qbroad`` and
-  ``qbroad_seperable``. The constant model supports ``width``.
+  changing the parallel partition. Specify each ``PDFParameter`` by name
+  and, for site parameters, a zero-based site index. Leave the index at ``-1``
+  for width and lattice parameters.
+
+  * The Jeong model supports ``delta1``, ``delta2``, ``qbroad`` and
+    ``qbroad_seperable``. The constant model supports ``width``.
+  * Atomic and periodic structures support Cartesian positions ``x``, ``y``,
+    ``z`` and displacements ``uiso``, ``u11``, ``u22``, ``u33``, ``u12``,
+    ``u13``, ``u23``. Off-diagonal elements vary in symmetric pairs.
+    With crystal symmetry expansion, the only site parameter is ``uiso``,
+    which shifts all three diagonal tensor entries together.
+  * Periodic and crystal structures support ``a``, ``b``, ``c``, ``alpha``,
+    ``beta`` and ``gamma`` at fixed fractional coordinates and Cartesian
+    displacements. Angle derivatives are per degree. With crystal symmetry
+    expansion, all sites must be isotropic for lattice derivatives.
+    Lattice derivatives require the built-in implementation of a baseline
+    named ``linear``.
+
+  The ``nosymmetry`` wrapper disables symmetry expansion and retains the
+  source lattice. The ``nometa`` wrapper preserves parameter availability.
   Use ``PDFCalculator::hasPDFDerivative`` to check whether a parameter is
   available for the current calculation.

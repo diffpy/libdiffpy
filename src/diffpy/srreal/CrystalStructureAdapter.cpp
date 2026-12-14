@@ -229,7 +229,12 @@ void CrystalStructureAdapter::updateSymmetryPositions() const {
     Atom lca = a;
     this->toFractional(lca);
     msymatoms[i] = this->expandLatticeAtom(lca);
-    for (Atom& ai : msymatoms[i]) this->toCartesian(ai);
+    for (Atom& ai : msymatoms[i]) {
+      this->toCartesian(ai);
+      // Isotropic U stays scalar even when the metric changes at fixed
+      // symmetry.
+      if (!a.anisotropy) ai.uij_cartn = a.uij_cartn;
+    }
     msymsource[i] = a;
   }
   msymlattice = this->getLattice();

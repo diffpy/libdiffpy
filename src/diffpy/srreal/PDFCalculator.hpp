@@ -64,14 +64,33 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   QuantityType getF() const;
 
   /// Whether an analytic derivative is available for the last eval().
-  /// The Jeong model supports delta1, delta2, qbroad and qbroad_seperable.
-  /// The constant model supports width. All use site = -1.
   bool hasPDFDerivative(const PDFParameter&) const noexcept;
   /// Derivatives of getPDF() on getRgrid(), in the order requested.
   /// Returns one array per parameter, including repeated parameters.
-  /// Requires a current, unpartitioned evaluation on a supported structure
-  /// with a Gaussian or cropped Gaussian profile. Re-evaluate after changing
+  /// Requires a current, unpartitioned evaluation with the built-in
+  /// PDFCalculator, Gaussian or cropped Gaussian profile and Jeong,
+  /// Debye-Waller or constant peak width model. Re-evaluate after changing
   /// the structure, including in-place edits, evaluator or partition.
+  ///
+  /// - With site = -1, the Jeong model supports delta1, delta2, qbroad
+  ///   and qbroad_seperable. The constant model supports width.
+  /// - With a zero-based site index, x, y, z vary the Cartesian position
+  ///   at fixed lattice. The displacement parameter uiso shifts all three
+  ///   diagonal entries of the Cartesian tensor together. Of the individual
+  ///   elements u11, u22, u33, u12, u13, u23, only u11 affects an isotropic
+  ///   site. Off-diagonal elements vary in symmetric pairs. All displacement
+  ///   derivatives vanish with the constant width model.
+  /// - With site = -1, a, b, c, alpha, beta, gamma vary the lattice at
+  ///   fixed fractional positions and Cartesian tensors. Angle derivatives
+  ///   are per degree. A baseline named "linear" must be the built-in
+  ///   LinearBaseline for lattice derivatives.
+  ///
+  /// Atomic and periodic adapters support all site parameters. With crystal
+  /// symmetry expansion only uiso is available per site. Lattice parameters
+  /// require a periodic or crystal source and, with symmetry expansion,
+  /// all sites isotropic. nosymmetry disables expansion but keeps the source
+  /// lattice. nometa does not change availability.
+  ///
   /// Leaves the value and evaluator unchanged. Throws std::invalid_argument
   /// naming the parameter and reason if any derivative is unavailable.
   std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);

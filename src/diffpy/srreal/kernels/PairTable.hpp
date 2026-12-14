@@ -40,6 +40,7 @@
 namespace diffpy {
 namespace srreal {
 
+class Lattice;
 class PeriodicStructureAdapter;
 class PeakWidthModel;
 class PeakProfile;
@@ -56,6 +57,10 @@ class DLL_EXPORT PairTable {
   static bool supports(const StructureAdapter& stru);
   /// Compare the sites in order, including lattice and symmetry.
   static bool matches(const StructureAdapter&, const StructureAdapter&);
+  /// Whether the table expands sites into symmetry-equivalent positions.
+  static bool usesSymmetry(const StructureAdapter& stru);
+  /// Lattice of the periodic source even under nosymmetry, null for a cluster.
+  static const Lattice* sourceLattice(const StructureAdapter& stru);
 
   /// Number of searches for the pairs of periodic structures so far.
   int countSearches() const { return msearches; }
