@@ -15,7 +15,8 @@
  * being called per point:
  *   g = exp(-b x^2): g(x + h) = g(x) rho(x), rho(x + h) = rho(x) exp(-2 b h^2)
  *   sin, cos of x+d: s' = s cos(d) + c sin(d),  c' = c cos(d) - s sin(d)
- * xsimd::exp and xsimd::sincos reseed them every RESEED_STEPS vector steps
+ *   fixed distances: sin(x + 2d) = 2 cos(d) sin(x + d) - sin(x)
+ * The vector math functions reseed them every RESEED_STEPS vector steps
  * to limit the rounding error.  Windows too far from the peak for the
  * recurrence go to the scalar kernel.
  *
@@ -199,6 +200,30 @@ struct SIMDKernel {
       B rscaled = xsimd::fma(x, vinvdist, one);
       // Advance before the loop, the next seeds then do not wait for it.
       steps += B(double(ivec - i));
+      if constexpr (Polynomial && !Single) {
+        // Reuse each row's coefficients across two adjacent vectors.
+        constexpr int count = 2;
+        for (; ivec - i >= count * W; i += count * W) {
+          B offset[count], peak[count];
+          for (int k = 0; k < count; ++k) {
+            offset[k] = x;
+            peak[k] = g * rscaled;
+            g *= ratio;
+            ratio *= ratiostep;
+            rscaled += vrscalestep;
+            x += xstep;
+          }
+          for (int j = 0; j < a.nrows; ++j) {
+            const auto& row = a.rows[j];
+            const B p0(row.c0), p1(row.c1), p2(row.c2);
+            for (int k = 0; k < count; ++k) {
+              const B u = offset[k];
+              const B poly = xsimd::fma(u, xsimd::fma(u, p2, p1), p0);
+              addProduct(row.out + i + k * W, peak[k], poly);
+            }
+          }
+        }
+      }
       for (; i < ivec; i += W) {
         if constexpr (Single) {
           const B poly = xsimd::fma(x, xsimd::fma(x, c2, c1), c0);
@@ -235,8 +260,11 @@ struct SIMDKernel {
       addGaussianWindow<true>(a);
   }
 
-  template <bool Derivative, bool FixedDistance = false, class Args>
-  static void addDebyeSum(const Args& a) {
+  template <bool Derivative, bool FixedDistance = false, bool Multi = false,
+            class Args>
+  static void addDebyeSum(const Args& args) {
+    // Vector stores may alias the arguments. Keep the window parameters local.
+    const Args a = args;
     // Debye-Waller factor exp(-alpha kq^2) and its ratio over W steps.
     const double dwstep = a.dwsigma * a.qstep;
     const double alpha = 0.5 * dwstep * dwstep;
@@ -247,7 +275,7 @@ struct SIMDKernel {
     // Rotation of (sin, cos) of q * dist over W steps.
     const double wangle = W * a.qstep * a.dist;
     const B cosw(cos(wangle));
-    const B sinw(sin(wangle));
+    const B sinw(FixedDistance ? 0.0 : sin(wangle));
     const B vqstep(a.qstep);
     const B vdist(a.dist);
     const B vdwsigma(a.dwsigma);
@@ -257,19 +285,46 @@ struct SIMDKernel {
     const B neghalf(-0.5);
     const B lanes = laneIndex();
     B c0, c1, c2, qstep;
+    double* out = a.out;
     if constexpr (Derivative) {
-      c0 = B(a.c0);
-      c1 = B(a.c1);
-      c2 = B(a.c2);
+      if constexpr (!Multi) {
+        const auto& row = a.rows[0];
+        c0 = B(row.c0);
+        c1 = B(row.c1);
+        c2 = B(row.c2);
+        out = row.out;
+      }
       qstep = B(W * a.qstep);
     }
-    auto term = [&](B q, B s, B c) {
+    // Unit occupancies need no scaling. For other occupancies keep the
+    // multiplication order of the one-pair precision cutoff.
+    const bool unit = Derivative && a.occ0 == 1.0 && a.occ1 == 1.0;
+    auto amplitude = [&](B g, B f0, B f1) {
+      if (unit) return g * f0 * f1;
+      return g * (f0 * B(a.occ0)) * (f1 * B(a.occ1));
+    };
+    auto term = [](B q, B s, B c, B p0, B p1, B p2) {
       if constexpr (FixedDistance)
-        return xsimd::fma(c2 * q, q, c0) * s;
-      else if constexpr (Derivative)
-        return xsimd::fma(xsimd::fma(c2 * q, q, c0), s, c1 * q * c);
+        return xsimd::fma(p2 * q, q, p0) * s;
       else
-        return s;
+        return xsimd::fma(xsimd::fma(p2 * q, q, p0), s, p1 * q * c);
+    };
+    auto add = [&](int k, B t, B q, B s, B c, int n = W) {
+      auto store = [&](double* dest, B v) {
+        if (n == W)
+          addProduct(dest + k, t, v);
+        else
+          addProductPartial(dest + k, t, v, n);
+      };
+      if constexpr (Multi) {
+        for (int j = 0; j < a.nrows; ++j) {
+          const auto& row = a.rows[j];
+          store(row.out, term(q, s, c, B(row.c0), B(row.c1), B(row.c2)));
+        }
+      } else if constexpr (Derivative)
+        store(out, term(q, s, c, c0, c1, c2));
+      else
+        store(out, s);
     };
     for (int kq = a.kqlo; kq < a.kqhi;) {
       const int kqend = blockEnd(kq, a.kqhi);
@@ -280,37 +335,51 @@ struct SIMDKernel {
       // g includes the sine scale.
       B g = vsinescale * xsimd::exp(neghalf * dwq * dwq);
       B ratio = xsimd::exp(negalpha * (twow * k + ww));
-      auto [s, c] = xsimd::sincos(q * vdist);
-      // The pairs are counted in the sine, which leaves the terms for
-      // their comparison with the precision.  The rotation keeps the
-      // scale of (sin, cos).
+      B s, c;
+      if constexpr (FixedDistance) {
+        // For fixed distances c holds the next sine instead of a cosine.
+        s = xsimd::sin(q * vdist);
+        c = xsimd::sin(q * vdist + B(wangle));
+      } else {
+        auto sc = xsimd::sincos(q * vdist);
+        s = sc.first;
+        c = sc.second;
+      }
+      // Scale the seeds by the pair count so the cutoff uses the
+      // damping and scattering factors of a single pair.
       s *= vcount;
       c *= vcount;
       for (; kq < kqvec; kq += W) {
-        const B t = g * (B::load_unaligned(a.sf0 + kq) * B(a.occ0)) *
-                    (B::load_unaligned(a.sf1 + kq) * B(a.occ1));
+        const B t = amplitude(g, B::load_unaligned(a.sf0 + kq),
+                              B::load_unaligned(a.sf1 + kq));
         const BB small = xsimd::abs(t) <= vprec;
         if (xsimd::any(small)) {
           // Keep the lanes before the first small term.
-          addProduct(a.out + kq, truncated(t, small), term(q, s, c));
+          add(kq, truncated(t, small), q, s, c);
           return;
         }
-        addProduct(a.out + kq, t, term(q, s, c));
+        add(kq, t, q, s, c);
         if constexpr (Derivative) q += qstep;
         g *= ratio;
         ratio *= ratiostep;
-        const B snext = xsimd::fma(s, cosw, c * sinw);
-        c = xsimd::fms(c, cosw, s * sinw);
-        s = snext;
+        if constexpr (FixedDistance) {
+          const B snext = xsimd::fms(c, cosw + cosw, s);
+          s = c;
+          c = snext;
+        } else {
+          const B snext = xsimd::fma(s, cosw, c * sinw);
+          c = xsimd::fms(c, cosw, s * sinw);
+          s = snext;
+        }
       }
       if (kq < kqend) {
         const int n = kqend - kq;
         // Unused lanes have zero t and do not reach the output.
-        B t = g * (loadPartial(a.sf0 + kq, n) * B(a.occ0)) *
-              (loadPartial(a.sf1 + kq, n) * B(a.occ1));
+        B t =
+          amplitude(g, loadPartial(a.sf0 + kq, n), loadPartial(a.sf1 + kq, n));
         const BB small = xsimd::abs(t) <= vprec;
         if (xsimd::any(small)) t = truncated(t, small);
-        addProductPartial(a.out + kq, t, term(q, s, c), n);
+        add(kq, t, q, s, c, n);
         return;
       }
     }
@@ -318,10 +387,15 @@ struct SIMDKernel {
 
   static constexpr DebyeSum debyeSum = addDebyeSum<false>;
   static void debyeDerivative(const DebyeDerivativeArgs& a) {
-    if (a.c1 == 0.0)
-      addDebyeSum<true, true>(a);
+    if (a.nrows == 1) {
+      if (a.rows[0].c1 == 0.0)
+        addDebyeSum<true, true>(a);
+      else
+        addDebyeSum<true>(a);
+    } else if (a.fixedDistance())
+      addDebyeSum<true, true, true>(a);
     else
-      addDebyeSum<true>(a);
+      addDebyeSum<true, false, true>(a);
   }
 
   static int bondCandidates(const BondCandidatesArgs& a) {

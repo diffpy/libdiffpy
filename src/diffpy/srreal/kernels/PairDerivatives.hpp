@@ -34,15 +34,18 @@ struct PDFDerivativeColumn {
   std::optional<R3::Matrix> lattice;
   double slope = 0.0;
   double* row = nullptr;
+  /// Nonempty CPU slices after the first, in summation order.
+  std::vector<const double*> partials;
 
+  void reduce(size_t npts) const;
   bool allPairs() const { return lattice || !widths.empty(); }
 };
 
 struct PairSumState;
-void pdfDerivativeSum(PDFPairSumArgs&, std::span<const PDFDerivativeColumn>,
+void pdfDerivativeSum(PDFPairSumArgs&, std::span<PDFDerivativeColumn>,
                       PairSumState&);
 
-void debyeDerivativeSum(DebyePairSumArgs&, std::span<const PDFDerivativeColumn>,
+void debyeDerivativeSum(DebyePairSumArgs&, std::span<PDFDerivativeColumn>,
                         PairSumState&);
 
 /// Pair geometry before reducing the direction and the two displacements.

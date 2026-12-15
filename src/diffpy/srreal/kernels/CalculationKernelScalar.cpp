@@ -58,8 +58,11 @@ void gaussianPolyWindowScalar(const GaussianPolyWindowArgs& args) {
 
 constexpr GaussianWindow gaussianWindowScalar = addGaussianWindow<false>;
 
-template <bool Derivative, bool FixedDistance = false, class Args>
+template <bool Derivative, bool FixedDistance = false, bool Multi = false,
+          class Args>
 inline void addDebyeSum(const Args& a) {
+  DerivativeRow row;
+  if constexpr (Derivative && !Multi) row = a.rows[0];
   for (int kq = a.kqlo; kq < a.kqhi; ++kq) {
     const double q = kq * a.qstep;
     const double dwq = a.dwsigma * q;
@@ -68,12 +71,19 @@ inline void addDebyeSum(const Args& a) {
                              (a.sf0[kq] * a.occ0) * (a.sf1[kq] * a.occ1);
     if (fabs(sinescale) <= a.prec) break;
     const double s = sin(q * a.dist);
-    if constexpr (FixedDistance) {
-      a.out[kq] += a.count * sinescale * ((a.c0 + a.c2 * q * q) * s);
-    } else if constexpr (Derivative) {
-      const double c = cos(q * a.dist);
-      a.out[kq] +=
-        a.count * sinescale * ((a.c0 + a.c2 * q * q) * s + a.c1 * q * c);
+    if constexpr (Derivative) {
+      const double c = FixedDistance ? 0.0 : cos(q * a.dist);
+      const double factor = a.count * sinescale;
+      auto add = [&](const DerivativeRow& r) {
+        double term = (r.c0 + r.c2 * q * q) * s;
+        if constexpr (!FixedDistance) term += r.c1 * q * c;
+        r.out[kq] += factor * term;
+      };
+      if constexpr (Multi) {
+        for (int j = 0; j < a.nrows; ++j) add(a.rows[j]);
+      } else {
+        add(row);
+      }
     } else {
       a.out[kq] += a.count * sinescale * s;
     }
@@ -85,10 +95,15 @@ constexpr DebyeSum debyeSumScalar = addDebyeSum<false>;
 void debyeDerivativeScalar(const DebyeDerivativeArgs& args) {
   // A local copy keeps the coefficients independent of stores to out.
   const auto a = args;
-  if (a.c1 == 0.0)
-    addDebyeSum<true, true>(a);
+  if (a.nrows == 1) {
+    if (a.rows[0].c1 == 0.0)
+      addDebyeSum<true, true>(a);
+    else
+      addDebyeSum<true>(a);
+  } else if (a.fixedDistance())
+    addDebyeSum<true, true, true>(a);
   else
-    addDebyeSum<true>(a);
+    addDebyeSum<true, false, true>(a);
 }
 
 int bondCandidatesScalar(const BondCandidatesArgs& a) {

@@ -10,6 +10,7 @@
  *****************************************************************************/
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <numbers>
 #include <set>
@@ -376,15 +377,21 @@ template <class Calculator>
 void PDFDerivatives<Calculator>::finishPairs(
   vector<QuantityType>& rv, const QuantityType& grid,
   const QuantityType& factors) const {
-  // Starting a worker for a few short rows can cost more than the transforms.
-  constexpr size_t pointsPerWorker = 16384;
-  const auto n =
-    max<size_t>(1, pairColumns.size() * grid.size() / pointsPerWorker);
-  const int workers = min(int(min(n, pairColumns.size())),
-                          kernels::workerCount(kernels::pairCount(args.g)));
+  // Launch cost grows with the worker count, while each worker's share
+  // of the transforms falls inversely. Debye does one transform per row.
+  const size_t rows = pairColumns.size();
+  const double work = double(rows) * grid.size() / (debye ? 4096 : 1792);
+  // The first few threads are inexpensive once there is enough work.
+  const size_t minimum = work >= 4 ? 4 : 1;
+  const auto target = max(minimum, size_t(sqrt(work) + 0.5));
+  const size_t limit = kernels::workerCount(kernels::pairCount(args.g));
+  // Use the fewest workers that give the same maximum rows per worker.
+  const size_t perWorker = 1 + (rows - 1) / min(limit, target);
+  const int workers = int(1 + (rows - 1) / perWorker);
   kernels::runWorkers(workers, [&](int worker) {
     for (size_t i = worker; i < pairColumns.size(); i += workers) {
       auto& row = rv[pairRows[i]];
+      pairColumns[i].reduce(row.size());
       addOccupancyNormalization(pairColumns[i], row);
       QuantityType pdf;
       if constexpr (debye) {
@@ -427,9 +434,12 @@ vector<QuantityType> PDFDerivatives<Calculator>::get(
     }
   }
   const bool pairs = !pairColumns.empty() && !calc.value().empty();
-  if (pairs)
+  kernels::DerivativeBuffer buffer;
+  if (pairs) {
     sumPairs(rv);
-  else if (envelopeColumns.empty())
+    // Keep this request's partials alive across calls to user envelopes.
+    swap(buffer, calc.mallpairs.pairsum->derivativeBuffer);
+  } else if (envelopeColumns.empty())
     return rv;
 
   // Evaluate user envelopes once, on the calling thread.
@@ -439,7 +449,11 @@ vector<QuantityType> PDFDerivatives<Calculator>::get(
   else
     grid = calc.getExtendedRgrid();
   const auto factors = envelopeFactors(grid);
-  if (pairs) finishPairs(rv, grid, factors);
+  if (pairs) {
+    finishPairs(rv, grid, factors);
+    buffer.trim(64u << 20);
+    swap(buffer, calc.mallpairs.pairsum->derivativeBuffer);
+  }
   for (const auto& [i, column, rate] : envelopeTerms) {
     auto& row = rv[i];
     const auto& pdf = envelopeColumns[column].pdf;

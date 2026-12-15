@@ -285,10 +285,34 @@ struct PDFDerivativeIndex {
   int version = -1;
 };
 
+/// Storage for partial derivative rows. Each worker initializes the rows
+/// it touches before adding to them.
+struct DerivativeBuffer {
+  using Rows = std::vector<std::vector<double>>;
+  std::vector<Rows> workers;
+  int length = 0;
+
+  void prepare(int count, int npts) {
+    if (length != npts) workers.clear();
+    length = npts;
+    workers.resize(count);
+  }
+
+  // Reuse small buffers without retaining a wide request's allocations
+  // for the life of the calculator. Capacity includes padding and unused space.
+  void trim(std::size_t maxBytes) {
+    std::size_t capacity = 0;
+    for (const auto& rows : workers)
+      for (const auto& row : rows) capacity += row.capacity();
+    if (capacity > maxBytes / sizeof(double)) *this = {};
+  }
+};
+
 /// What a calculator keeps for its sums over all pairs.
 struct PairSumState {
   PairTable table;
   PDFDerivativeIndex derivatives;
+  DerivativeBuffer derivativeBuffer;
   /// Immutable source for checking derivatives after in-place edits.
   StructureAdapterConstPtr evaluated;
   PairSumWorkspace* workspaceFor(const CalculationKernel& kernel);

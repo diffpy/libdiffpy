@@ -608,6 +608,22 @@ TEST_CASE("TestPDFDerivatives::test_empty", "[PDFDerivatives]") {
 }
 
 #ifdef LIBDIFFPY_TEST_PAIR_DERIVATIVES
+TEST_CASE("TestPDFDerivatives::test_retained_buffer", "[PDFDerivatives]") {
+  kernels::DerivativeBuffer buffer;
+  buffer.prepare(2, 4);
+  size_t bytes = 0;
+  for (auto& rows : buffer.workers) {
+    auto& row = rows.emplace_back();
+    row.reserve(12);
+    bytes += row.capacity() * sizeof(double);
+  }
+  buffer.trim(bytes);
+  REQUIRE(buffer.workers.size() == 2);
+  for (const auto& rows : buffer.workers) CHECK(rows.at(0).capacity() >= 12);
+  buffer.trim(bytes - sizeof(double));
+  CHECK(buffer.workers.empty());
+}
+
 TEST_CASE("TestPDFDerivatives::test_pair_detail", "[PDFDerivatives]") {
   using namespace diffpy::srreal::kernels;
   auto bits = [](double x) { return std::bit_cast<std::uint64_t>(x); };

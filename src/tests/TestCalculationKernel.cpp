@@ -633,28 +633,37 @@ TEST_CASE("TestCalculationKernel::test_window_lengths", "[CalculationKernel]") {
               CHECK(maxRelativeError(actual, reference) <= KERNEL_TOLERANCE);
               CHECK(sameUntouched(actual, reference, fill));
 
-              // The derivative and the value stop at the same Q.
+              // Check both a fixed-distance peak and one with mixed rows.
               for (double c1 : {0.0, -1.3}) {
-                QuantityType derivative(hi + padding, fill);
-                DebyeDerivativeArgs a{args, 0.4, c1, 0.17};
-                a.out = derivative.data();
-                kernel.debyeDerivative(a);
-                std::ranges::fill(reference, fill);
-                for (int k = lo; k < hi; ++k) {
-                  const double q = k * a.qstep;
-                  const double x = q * a.dist, dwq = a.dwsigma * q;
-                  const double t = (scale / a.dist) *
-                                   std::exp(-0.5 * dwq * dwq) *
-                                   (a.sf0[k] * a.occ0) * (a.sf1[k] * a.occ1);
-                  if (std::abs(t) <= prec) break;
-                  reference[k] += count * t *
-                                  ((a.c0 + a.c2 * q * q) * std::sin(x) +
-                                   a.c1 * q * std::cos(x));
+                QuantityType first(hi + padding, fill), second(first);
+                const DerivativeRow rows[] = {{first.data(), 0.4, 0.0, 0.17},
+                                              {second.data(), -0.3, c1, -0.04}};
+                kernel.debyeDerivative({args, rows, 2});
+                for (auto row : rows) {
+                  const QuantityType derivative(row.out,
+                                                row.out + first.size());
+                  std::ranges::fill(reference, fill);
+                  for (int k = lo; k < hi; ++k) {
+                    const double q = k * args.qstep;
+                    const double x = q * args.dist, dwq = args.dwsigma * q;
+                    const double t =
+                      (scale / args.dist) * std::exp(-0.5 * dwq * dwq) *
+                      (args.sf0[k] * args.occ0) * (args.sf1[k] * args.occ1);
+                    if (std::abs(t) <= prec) break;
+                    reference[k] += count * t *
+                                    ((row.c0 + row.c2 * q * q) * std::sin(x) +
+                                     row.c1 * q * std::cos(x));
+                  }
+                  CHECK(maxRelativeError(derivative, reference) <=
+                        KERNEL_TOLERANCE);
+                  CHECK(sameUntouched(derivative, reference, fill));
+                  CHECK(sameUntouched(derivative, actual, fill));
+                  QuantityType single(first.size(), fill);
+                  row.out = single.data();
+                  kernel.debyeDerivative({args, &row, 1});
+                  CHECK(maxRelativeError(single, reference) <=
+                        KERNEL_TOLERANCE);
                 }
-                CHECK(maxRelativeError(derivative, reference) <=
-                      KERNEL_TOLERANCE);
-                CHECK(sameUntouched(derivative, reference, fill));
-                CHECK(sameUntouched(derivative, actual, fill));
               }
             }
           }

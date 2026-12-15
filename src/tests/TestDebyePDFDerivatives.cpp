@@ -129,8 +129,20 @@ TEST_CASE("TestDebyePDFDerivatives::test_occupancy_cutoff",
     } else {
       checkOccupancyIdentity(calc);
     }
-    const auto row = calc.getPDFDerivatives({{"occupancy", 0}}).at(0);
-    CHECK(maxRelativeError(row, expected) <= KERNEL_TOLERANCE);
+    testAllKernels([&] {
+      const PDFVariable occupancy = {{{"occupancy", 0}, 1.0}};
+      const PDFVariable mixed = {{{"x", 0}, 0.5}, {{"occupancy", 0}, -2.0}};
+      const auto rows =
+        calc.getPDFDerivatives(Variables{occupancy, mixed, {{{"x", 0}, 1.0}}});
+      CHECK(maxRelativeError(rows.at(0), expected) <= KERNEL_TOLERANCE);
+      // At an empty end the distance term drops out of both rows.
+      if (a == 0.0) {
+        auto scaled = expected;
+        for (double& x : scaled) x *= -2.0;
+        CHECK(maxRelativeError(rows.at(1), scaled) <= KERNEL_TOLERANCE);
+        CHECK(rows.at(2) == QuantityType(expected.size(), 0.0));
+      }
+    });
   }
 }
 

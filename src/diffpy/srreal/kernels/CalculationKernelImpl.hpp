@@ -90,10 +90,17 @@ struct DebyeSumArgs {
   double occ0 = 1.0, occ1 = 1.0;
 };
 
-/// With q, t and the cutoff as in DebyeSumArgs, add the derivative
+/// With q, t and the cutoff as in DebyeSumArgs, add to each row
 ///     count * t * ((c0 + c2*q*q) * sin(q*dist) + c1*q * cos(q*dist)).
 struct DebyeDerivativeArgs : DebyeSumArgs {
-  double c0, c1, c2;
+  const DerivativeRow* rows;
+  int nrows;
+
+  bool fixedDistance() const {
+    for (int i = 0; i < nrows; ++i)
+      if (rows[i].c1 != 0.0) return false;
+    return true;
+  }
 };
 
 /// Select candidate bonds from n points by their squared distance.
