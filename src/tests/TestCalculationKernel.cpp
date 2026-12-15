@@ -377,9 +377,8 @@ TEST_CASE("TestCalculationKernel::test_gaussian_poly_window",
       };
       auto poly = [&](double c0, double c1, double c2) {
         QuantityType out(n, 0.0);
-        GaussianPolyWindowArgs a{args, c0, c1, c2};
-        a.out = out.data();
-        scalar.gaussianPolyWindow(a);
+        const DerivativeRow row{out.data(), c0, c1, c2};
+        scalar.gaussianPolyWindow({args, &row, 1});
         return out;
       };
       const double b = 4 * std::numbers::ln2 / (w * w);
@@ -419,18 +418,27 @@ TEST_CASE("TestCalculationKernel::test_gaussian_poly_kernels",
     auto check = [&](int lo, int hi, double d, double w, bool cropped) {
       INFO("window [" << lo << ", " << hi << "), dist " << d << ", fwhm " << w
                       << ", cropped " << cropped);
-      QuantityType expected(hi + 11, 0.0);
-      QuantityType actual(expected.size(), fill);
-      const GaussianWindowArgs peak{
-        expected.data(), lo, hi, 100, 0.01, d, w, -1.5, 2.0, cropped, 1.5};
-      GaussianPolyWindowArgs a{peak, 0.4, -1.3, 2.5};
-      if (w > 0.0) scalar.gaussianPolyWindow(a);
-      // A nonzero starting value reveals whether the kernel adds to it.
-      for (double& y : expected) y += fill;
-      a.out = actual.data();
-      kernel.gaussianPolyWindow(a);
-      CHECK(maxRelativeError(actual, expected) <= KERNEL_TOLERANCE);
-      CHECK(sameUntouched(actual, expected, fill));
+      const GaussianWindowArgs peak{nullptr, lo,   hi,  100,     0.01, d,
+                                    w,       -1.5, 2.0, cropped, 1.5};
+      QuantityType a(hi + 11, fill), b = a, c = a;
+      const DerivativeRow rows[] = {{a.data(), 0.4, -1.3, 2.5},
+                                    {b.data(), -3.5, 2.1, 0},
+                                    {c.data(), 0, 0, -0.7}};
+      kernel.gaussianPolyWindow({peak, rows, 3});
+      for (auto row : rows) {
+        const QuantityType actual(row.out, row.out + a.size());
+        QuantityType expected(a.size(), 0.0);
+        row.out = expected.data();
+        if (w > 0.0) scalar.gaussianPolyWindow({peak, &row, 1});
+        // A nonzero starting value reveals whether the kernel adds to it.
+        for (double& y : expected) y += fill;
+        CHECK(maxRelativeError(actual, expected) <= KERNEL_TOLERANCE);
+        CHECK(sameUntouched(actual, expected, fill));
+        QuantityType single(a.size(), fill);
+        row.out = single.data();
+        kernel.gaussianPolyWindow({peak, &row, 1});
+        CHECK(maxRelativeError(single, expected) <= KERNEL_TOLERANCE);
+      }
     };
     for (bool cropped : {false, true}) {
       for (double w : {-0.5, 0.0, 0.12, 0.68}) check(3, 528, 3.657, w, cropped);
@@ -448,11 +456,9 @@ TEST_CASE("TestCalculationKernel::test_gaussian_poly_kernels",
     }
     QuantityType out(24, fill);
     const double nan = std::numeric_limits<double>::quiet_NaN();
+    const DerivativeRow row{out.data(), 1.0, 1.0, 1.0};
     kernel.gaussianPolyWindow(
-      {{out.data(), 1, 23, 0, 0.01, 0.1, nan, 1.0, 1.0, false, 1.5},
-       1.0,
-       1.0,
-       1.0});
+      {{nullptr, 1, 23, 0, 0.01, 0.1, nan, 1.0, 1.0, false, 1.5}, &row, 1});
     CHECK(out.front() == fill);
     CHECK(out.back() == fill);
     for (int i = 1; i < 23; ++i) CHECK(std::isnan(out[i]));
@@ -628,25 +634,28 @@ TEST_CASE("TestCalculationKernel::test_window_lengths", "[CalculationKernel]") {
               CHECK(sameUntouched(actual, reference, fill));
 
               // The derivative and the value stop at the same Q.
-              QuantityType derivative(hi + padding, fill);
-              DebyeDerivativeArgs a{args, 0.4, -1.3, 0.17};
-              a.out = derivative.data();
-              kernel.debyeDerivative(a);
-              std::ranges::fill(reference, fill);
-              for (int k = lo; k < hi; ++k) {
-                const double q = k * a.qstep;
-                const double x = q * a.dist, dwq = a.dwsigma * q;
-                const double t = (scale / a.dist) * std::exp(-0.5 * dwq * dwq) *
-                                 (a.sf0[k] * a.occ0) * (a.sf1[k] * a.occ1);
-                if (std::abs(t) <= prec) break;
-                reference[k] += count * t *
-                                ((a.c0 + a.c2 * q * q) * std::sin(x) +
-                                 a.c1 * q * std::cos(x));
+              for (double c1 : {0.0, -1.3}) {
+                QuantityType derivative(hi + padding, fill);
+                DebyeDerivativeArgs a{args, 0.4, c1, 0.17};
+                a.out = derivative.data();
+                kernel.debyeDerivative(a);
+                std::ranges::fill(reference, fill);
+                for (int k = lo; k < hi; ++k) {
+                  const double q = k * a.qstep;
+                  const double x = q * a.dist, dwq = a.dwsigma * q;
+                  const double t = (scale / a.dist) *
+                                   std::exp(-0.5 * dwq * dwq) *
+                                   (a.sf0[k] * a.occ0) * (a.sf1[k] * a.occ1);
+                  if (std::abs(t) <= prec) break;
+                  reference[k] += count * t *
+                                  ((a.c0 + a.c2 * q * q) * std::sin(x) +
+                                   a.c1 * q * std::cos(x));
+                }
+                CHECK(maxRelativeError(derivative, reference) <=
+                      KERNEL_TOLERANCE);
+                CHECK(sameUntouched(derivative, reference, fill));
+                CHECK(sameUntouched(derivative, actual, fill));
               }
-              CHECK(maxRelativeError(derivative, reference) <=
-                    KERNEL_TOLERANCE);
-              CHECK(sameUntouched(derivative, reference, fill));
-              CHECK(sameUntouched(derivative, actual, fill));
             }
           }
         }

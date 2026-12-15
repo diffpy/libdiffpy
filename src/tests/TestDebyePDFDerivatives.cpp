@@ -324,6 +324,11 @@ TEST_CASE("TestDebyePDFDerivatives::test_variable_fd",
   checkVariableFD<DebyePDFCalculator>();
 }
 
+TEST_CASE("TestDebyePDFDerivatives::test_small_cell_columns",
+          "[DebyePDFDerivatives]") {
+  checkSmallCellColumns<DebyePDFCalculator>();
+}
+
 TEST_CASE("TestDebyePDFDerivatives::test_variable_groups",
           "[DebyePDFDerivatives]") {
   checkVariableGroups<DebyePDFCalculator>();

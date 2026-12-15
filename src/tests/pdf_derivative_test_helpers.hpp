@@ -493,6 +493,12 @@ inline void checkRows(const Rows& rows, const Rows& expected) {
   }
 }
 
+// A different partition or order of coincident peaks can change rounding.
+// maxRelativeError returns infinity for a zero reference.
+inline void checkColumn(const QuantityType& row, const QuantityType& single) {
+  CHECK((row == single || maxRelativeError(row, single) < 1e-9));
+}
+
 template <class Calculator = PDFCalculator>
 inline void checkUpdate(const PeriodicStructureAdapterPtr& s, int site,
                         const Parameters& params, const auto& setup) {
@@ -520,7 +526,7 @@ inline void checkUpdate(const PeriodicStructureAdapterPtr& s, int site,
     checkRows(rows, reference);
     CHECK(rows == calc.getPDFDerivatives(params));
     for (size_t i = 0; i < params.size(); ++i)
-      CHECK(rows[i] == calc.getPDFDerivatives({params[i]}).at(0));
+      checkColumn(rows[i], calc.getPDFDerivatives({params[i]}).at(0));
     CHECK(calc.value() == value);
     CHECK(calc.getPDF() == pdf);
     CHECK(calc.getEvaluatorType() == OPTIMIZED);
@@ -584,7 +590,7 @@ void checkOccupancyUpdate() {
   // A request for one column gives the same row as the full request.
   for (size_t i = 0; i < params.size(); ++i) {
     INFO(params[i].name);
-    CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
+    checkColumn(rows[i], calc.getPDFDerivatives({params[i]}).at(0));
   }
   CHECK(sameBits(calc.value(), value));
   CHECK(sameBits(calc.getPDF(), pdf));
@@ -625,7 +631,7 @@ inline void checkParallelColumns(const auto& setup) {
                                 params[first + 2], params[first + 3]});
       REQUIRE(one.size() == 4);
       for (size_t k = 0; k < one.size(); ++k)
-        CHECK(sameBits(one[k], rows[first + k]));
+        checkColumn(rows[first + k], one[k]);
     }
   });
 }
@@ -740,7 +746,7 @@ void checkMixedEnvelopes() {
   REQUIRE(rows.size() == params.size());
   for (size_t i = 0; i < rows.size(); ++i) {
     INFO(params[i].name);
-    CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
+    checkColumn(rows[i], calc.getPDFDerivatives({params[i]}).at(0));
     auto expected = plain.at(i);
     for (double& v : expected) v *= extra->getScale();
     CHECK(maxRelativeError(rows[i], expected) <= 1e-15);
@@ -840,8 +846,10 @@ inline Rows checkVariableSums(auto& calc, const Variables& variables) {
   for (size_t i = 0; i < rows.size(); ++i) {
     INFO("variable " << i);
     const auto& v = variables[i];
-    if (v.size() == 1 && v.front().second == 1.0)
-      CHECK(sameBits(rows[i], plain.at(k)));
+    if (v.size() == 1 && v.front().second == 1.0) {
+      checkColumn(rows[i], plain.at(k++));
+      continue;
+    }
     QuantityType sum(n, 0.0);
     for (const auto& [p, rate] : v) addScaled(sum, plain.at(k++), rate);
     if (v.empty()) {
@@ -853,6 +861,43 @@ inline Rows checkVariableSums(auto& calc, const Variables& variables) {
     }
   }
   return rows;
+}
+
+template <class Calculator>
+void checkSmallCellColumns() {
+  const auto s = loadPeriodic("Ni.stru");
+  REQUIRE(s->countSites() == 4);
+  for (auto& atom : *s) atom.uij_cartn = 0.005 * R3::identity();
+  const PDFVariable edge = {{{"a"}, 1.0}, {{"b"}, 1.0}, {{"c"}, 1.0}};
+  const PDFVariable tied = {{{"uiso", 0}, 1.0},
+                            {{"uiso", 1}, -0.25},
+                            {{"uiso", 2}, 0.5},
+                            {{"uiso", 3}, 2.0}};
+  Variables vars = {edge,           {{{"delta2"}, 1.0}}, tied, {{{"a"}, 1.0}},
+                    {{{"b"}, 1.0}}, {{{"c"}, 1.0}},      {}};
+  const size_t firstSite = vars.size();
+  for (int i = 0; i < s->countSites(); ++i)
+    vars.push_back({{{"uiso", i}, 1.0}});
+  for (bool masked : {false, true}) {
+    INFO("masked " << masked);
+    Calculator calc;
+    setupLarge(calc);
+    // More than 40000 pairs, with many sites contributing to each shell.
+    calc.setRmax(36);
+    if (masked) calc.setPairMask(3, PairQuantity::ALLATOMSINT, false);
+    calc.eval(s);
+    const auto rows = checkVariableSums(calc, vars);
+    const auto again = calc.getPDFDerivatives(vars);
+    REQUIRE(again.size() == vars.size());
+    for (size_t i = 0; i < vars.size(); ++i) {
+      INFO("variable " << i);
+      CHECK(sameBits(rows[i], again[i]));
+      checkColumn(rows[i], calc.getPDFDerivatives(Variables{vars[i]}).at(0));
+    }
+    const QuantityType zero(calc.getRgrid().size(), 0.0);
+    CHECK(rows[firstSite] != zero);
+    CHECK((rows.back() == zero) == masked);
+  }
 }
 
 template <class Calculator>
@@ -901,7 +946,7 @@ void checkMixedVariables() {
                          {{"uiso", 5}, 0.03},
                          {{"occupancy", 5}, -0.2}}};
       const auto rows = checkVariableSums(calc, vars);
-      CHECK(sameBits(rows[0], calc.getPDFDerivatives(Variables{mixed}).at(0)));
+      checkColumn(rows[0], calc.getPDFDerivatives(Variables{mixed}).at(0));
     }
   }
 }
@@ -980,10 +1025,8 @@ void checkVariableGroups() {
       vars.push_back({{{"uiso", i + 1}, 0.2}, {{"occupancy", i}, -0.4}});
     }
     const auto rows = checkVariableSums(calc, vars);
-    // A single small group runs on one worker.
     for (size_t i = 0; i < rows.size(); ++i)
-      CHECK(
-        sameBits(rows[i], calc.getPDFDerivatives(Variables{vars[i]}).at(0)));
+      checkColumn(rows[i], calc.getPDFDerivatives(Variables{vars[i]}).at(0));
     const double error = maxRelativeError(rows[0], pdf);
     INFO("Occupancy identity " << error);
     CHECK(error <= KERNEL_TOLERANCE);

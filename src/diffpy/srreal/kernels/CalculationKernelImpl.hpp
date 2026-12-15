@@ -48,13 +48,21 @@ struct GaussianWindowArgs {
   double halfboundrel;
 };
 
-/// Add a Gaussian peak times a quadratic for a PDF derivative.
+/// Destination and coefficients of one derivative window.
+struct DerivativeRow {
+  double* out;
+  double c0, c1, c2;
+};
+
+/// Add one Gaussian peak to each row with its own quadratic and output.
+/// The rows supply the output pointers in place of GaussianWindowArgs::out.
 ///
 /// For each i in [ilo, ihi), with x, G and the cutoff as in GaussianWindowArgs:
 ///     out[i] += scale * G(x, fwhm) * (x / dist + 1) * (c0 + c1*x + c2*x*x)
 /// Nothing is added for fwhm <= 0.
 struct GaussianPolyWindowArgs : GaussianWindowArgs {
-  double c0, c1, c2;
+  const DerivativeRow* rows;
+  int nrows;
 };
 
 /// Add count equal pairs to the BaseDebyeSum F(Q) array.

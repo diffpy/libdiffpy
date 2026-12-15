@@ -282,7 +282,7 @@ TEST_CASE("TestPDFDerivatives::test_parallel_mask", "[PDFDerivatives]") {
   for (size_t i = 0; i < params.size(); ++i) {
     INFO("column " << i);
     CHECK(sameBits(rows[i], again[i]));
-    CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
+    checkColumn(rows[i], calc.getPDFDerivatives({params[i]}).at(0));
   }
   // After a large move the pairs are searched again. The derivatives equal
   // those of a new calculator.
@@ -314,7 +314,7 @@ TEST_CASE("TestPDFDerivatives::test_parallel_cluster", "[PDFDerivatives]") {
   const auto rows = calc.getPDFDerivatives(params);
   REQUIRE(rows.size() == params.size());
   for (size_t i = 0; i < params.size(); ++i)
-    CHECK(sameBits(rows[i], calc.getPDFDerivatives({params[i]}).at(0)));
+    checkColumn(rows[i], calc.getPDFDerivatives({params[i]}).at(0));
 }
 
 TEST_CASE("TestPDFDerivatives::test_shared_structure", "[PDFDerivatives]") {
@@ -491,14 +491,14 @@ TEST_CASE("TestPDFDerivatives::test_requests", "[PDFDerivatives]") {
     calc.getPDFDerivatives({{"qbroad"}, {"delta2"}, {"qbroad"}});
   REQUIRE(result.size() == 3);
   CHECK(result[0] == result[2]);
-  CHECK(result[0] == calc.getPDFDerivatives({{"qbroad"}}).at(0));
-  CHECK(result[1] == calc.getPDFDerivatives({{"delta2"}}).at(0));
+  checkColumn(result[0], calc.getPDFDerivatives({{"qbroad"}}).at(0));
+  checkColumn(result[1], calc.getPDFDerivatives({{"delta2"}}).at(0));
   CHECK(calc.value() == value);
   CHECK(calc.getPDF() == pdf);
   CHECK(calc.getEvaluatorTypeUsed() == BASIC);
   // A copy of the calculator gives the same derivatives.
   PDFCalculator copy(calc);
-  CHECK(copy.getPDFDerivatives({{"delta2"}}).at(0) == result[1]);
+  checkColumn(result[1], copy.getPDFDerivatives({{"delta2"}}).at(0));
   CHECK_THROWS_AS(calc.getPDFDerivatives({{"delta2"}, {"bad"}}),
                   std::invalid_argument);
 }
@@ -570,6 +570,10 @@ TEST_CASE("TestPDFDerivatives::test_variables", "[PDFDerivatives]") {
 
 TEST_CASE("TestPDFDerivatives::test_variable_fd", "[PDFDerivatives]") {
   checkVariableFD<PDFCalculator>();
+}
+
+TEST_CASE("TestPDFDerivatives::test_small_cell_columns", "[PDFDerivatives]") {
+  checkSmallCellColumns<PDFCalculator>();
 }
 
 TEST_CASE("TestPDFDerivatives::test_variable_groups", "[PDFDerivatives]") {

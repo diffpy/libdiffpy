@@ -39,19 +39,27 @@ void addGaussianWindow(const Args& a) {
     // Normalized by dist instead of r, see PeakProfile::addRDFPeak.
     const double yrdf = y * (x / a.dist + 1);
     if constexpr (Polynomial) {
-      const double poly = a.c0 + x * (a.c1 + x * a.c2);
-      a.out[i] += a.scale * yrdf * poly;
+      const double peak = a.scale * yrdf;
+      for (int j = 0; j < a.nrows; ++j) {
+        const auto& row = a.rows[j];
+        const double poly = row.c0 + x * (row.c1 + x * row.c2);
+        row.out[i] += peak * poly;
+      }
     } else {
       a.out[i] += a.scale * yrdf;
     }
   }
 }
 
-constexpr GaussianPolyWindow gaussianPolyWindowScalar = addGaussianWindow<true>;
+void gaussianPolyWindowScalar(const GaussianPolyWindowArgs& args) {
+  const auto a = args;
+  addGaussianWindow<true>(a);
+}
+
 constexpr GaussianWindow gaussianWindowScalar = addGaussianWindow<false>;
 
-template <bool Derivative, class Args>
-void addDebyeSum(const Args& a) {
+template <bool Derivative, bool FixedDistance = false, class Args>
+inline void addDebyeSum(const Args& a) {
   for (int kq = a.kqlo; kq < a.kqhi; ++kq) {
     const double q = kq * a.qstep;
     const double dwq = a.dwsigma * q;
@@ -60,7 +68,9 @@ void addDebyeSum(const Args& a) {
                              (a.sf0[kq] * a.occ0) * (a.sf1[kq] * a.occ1);
     if (fabs(sinescale) <= a.prec) break;
     const double s = sin(q * a.dist);
-    if constexpr (Derivative) {
+    if constexpr (FixedDistance) {
+      a.out[kq] += a.count * sinescale * ((a.c0 + a.c2 * q * q) * s);
+    } else if constexpr (Derivative) {
       const double c = cos(q * a.dist);
       a.out[kq] +=
         a.count * sinescale * ((a.c0 + a.c2 * q * q) * s + a.c1 * q * c);
@@ -71,7 +81,15 @@ void addDebyeSum(const Args& a) {
 }
 
 constexpr DebyeSum debyeSumScalar = addDebyeSum<false>;
-constexpr DebyeDerivative debyeDerivativeScalar = addDebyeSum<true>;
+
+void debyeDerivativeScalar(const DebyeDerivativeArgs& args) {
+  // A local copy keeps the coefficients independent of stores to out.
+  const auto a = args;
+  if (a.c1 == 0.0)
+    addDebyeSum<true, true>(a);
+  else
+    addDebyeSum<true>(a);
+}
 
 int bondCandidatesScalar(const BondCandidatesArgs& a) {
   int m = 0;

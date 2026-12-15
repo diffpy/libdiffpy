@@ -12,8 +12,11 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <numbers>
 #include <numeric>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,7 +44,106 @@ struct Tangents {
   }
 };
 
-using DerivativeGroups = PairGroupsT<Tangents>;
+/// Distance and width in the units of the width model. The type pair and
+/// multiplicity distinguish Debye terms with different precision cutoffs.
+struct Peak {
+  double dist, width;
+  std::int64_t tag;
+  unsigned weight;
+};
+
+/// The worker pools the sparse lists of contributions. Each list uses
+/// one-based indices so the pool can grow without invalidating links.
+struct PeakRows {
+  WidthGradient gradient;
+  size_t head = 0;
+  using Index = std::unordered_map<size_t, size_t>;
+  std::unique_ptr<Index> index;
+};
+
+struct PeakTable {
+  struct Entry {
+    Tangents sum;
+    size_t column, next;
+  };
+
+  explicit PeakTable(size_t capacity) : groups(capacity) {
+    entries.reserve(capacity);
+  }
+
+  PairGroupsT<PeakRows> groups;
+  std::vector<Entry> entries;
+  // The three sums become the window coefficients when the peak renders.
+  std::vector<DerivativeRow> rows;
+  int pairs = 0;
+  bool direct = false;
+  Peak single{};
+
+  // For shells shared by many sites, index the list so the cost of a
+  // lookup stays independent of the number of other columns in the shell.
+  void addIndexed(PeakRows& peak, size_t j, Tangents t) {
+    if (!peak.index) {
+      peak.index = std::make_unique<PeakRows::Index>();
+      for (size_t k = peak.head; k; k = entries[k - 1].next)
+        peak.index->emplace(entries[k - 1].column, k);
+    }
+    auto [it, inserted] = peak.index->try_emplace(j, entries.size() + 1);
+    if (inserted) {
+      entries.push_back({t, j, peak.head});
+      peak.head = entries.size();
+    } else {
+      entries[it->second - 1].sum += t;
+    }
+  }
+
+  void add(PeakRows& peak, size_t j, Tangents t) {
+    if (peak.index) return addIndexed(peak, j, t);
+    int scanned = 0;
+    for (size_t k = peak.head; k; k = entries[k - 1].next) {
+      auto& row = entries[k - 1];
+      if (row.column == j) {
+        row.sum += t;
+        return;
+      }
+      if (++scanned == 8) return addIndexed(peak, j, t);
+    }
+    entries.push_back({t, j, peak.head});
+    peak.head = entries.size();
+  }
+
+  void flush(const auto& output, const auto& render) {
+    for (const auto& g : groups.groups()) {
+      rows.clear();
+      for (size_t k = g.scale.head; k; k = entries[k - 1].next) {
+        const auto& [sum, j, next] = entries[k - 1];
+        if (sum.nonzero()) rows.push_back({output(j), sum.dd, sum.dw, sum.da});
+      }
+      if (!rows.empty())
+        render(Peak{g.dist, g.scale.gradient.width, g.tag, g.weight},
+               std::span(rows));
+    }
+    groups.clear();
+    entries.clear();
+    rows.clear();
+    pairs = 0;
+    direct = false;
+  }
+
+  // Sample accepted pairs, so a sparse column or a mask cannot hide misses.
+  // When most peaks are distinct, stream the rest of the batch directly.
+  void finishPair(const auto& output, const auto& render) {
+    constexpr int sample = 512;
+    if (direct) {
+      if (!rows.empty()) render(single, std::span(rows));
+      rows.clear();
+    } else if (pairs == sample && groups.groups().size() >= 3 * sample / 4) {
+      flush(output, render);
+      direct = true;
+    } else if (entries.size() >= GROUP_BATCH) {
+      flush(output, render);
+    }
+  }
+};
 
 /// Gradients with respect to the pair vector, shared by all moving columns.
 struct PairGradients {
@@ -102,18 +204,21 @@ inline void addSiteTangents(Tangents& t, Terms terms, const auto& a,
 }
 
 void addGaussianPeak(const PDFPairSumArgs& a, GaussianPolyWindow window,
-                     double* out, const DerivativeGroups::Group& g) {
-  const auto [sd, sw, sa] = g.scale;
-  const double half = a.halfboundrel * g.width;
+                     const Peak& g, std::span<DerivativeRow> rows) {
+  const double width = g.width;
+  const double half = a.halfboundrel * width;
   const int ilo = gridIndex(g.dist - half, a.rstep, a.rlosteps, 0, a.npts);
   const int ihi = gridIndex(g.dist + half, a.rstep, a.rlosteps, 1, a.npts);
   const GaussianWindowArgs peak{
-    out,           ilo,     ihi, a.rlosteps,         a.rstep,
-    g.dist,        g.width, 1.0, a.height / g.width, bool(a.cropped),
+    nullptr,       ilo,   ihi, a.rlosteps,       a.rstep,
+    g.dist,        width, 1.0, a.height / width, bool(a.cropped),
     a.halfboundrel};
-  const double b = 4 * std::numbers::ln2 / (g.width * g.width);
-  const double c0 = sa - sd / g.dist - sw / g.width;
-  window({peak, c0, 2 * b * sd, 2 * b * sw / g.width});
+  const double b = 4 * std::numbers::ln2 / (width * width);
+  for (auto& row : rows) {
+    const auto [out, sd, sw, sa] = row;
+    row = {out, sa - sd / g.dist - sw / width, 2 * b * sd, 2 * b * sw / width};
+  }
+  window({peak, rows.data(), int(rows.size())});
 }
 
 }  // namespace
@@ -175,7 +280,7 @@ struct Columns {
   std::vector<const PDFDerivativeColumn*> items;
   std::vector<std::vector<Site>> bySite;
   std::vector<Common> common;
-  bool moving = false, tensors = false, tied = false;
+  bool moving = false, tensors = false;
   bool occupancyOnly = true, widthParameters = false;
 
   double* add(const PDFDerivativeColumn& c) {
@@ -198,7 +303,6 @@ struct Columns {
       tensors |= term.kind == Term::Uij;
       occupancyOnly &= term.kind == Term::Occupancy;
     }
-    tied |= nsites && !c.allPairs();
     // Only columns touching every pair need a direct lookup by both ends.
     if (dense) {
       common.push_back({j, {}});
@@ -223,7 +327,7 @@ struct Columns {
   }
 };
 
-/// A column's owner depends only on its sites, never on the other columns.
+/// Collect repeated columns and partition the rest by site set.
 struct ColumnGroups {
   using SiteGroups = std::map<std::vector<int>, Columns>;
   SiteGroups local;
@@ -385,11 +489,10 @@ ClusterPair pairSites(const PairGeometryArgs& g, long long k,
   return {g.pairsite0[k], g.possite[g.pairpos[k]]};
 }
 
-template <bool Global, class Args, class GroupPair>
+template <bool Global, class Args>
 void groupTangents(const Args& a, const Columns& columns, long long k,
-                   ClusterPair cluster, std::vector<DerivativeGroups>& groups,
-                   const GroupPair& groupPair, int first = -1,
-                   int second = -1) {
+                   ClusterPair cluster, PeakTable& table, const auto& output,
+                   int first = -1, int second = -1) {
   if constexpr (Global) {
     if (columns.common.empty()) {
       const auto [i, j] = pairSites(a.g, k, cluster);
@@ -399,10 +502,48 @@ void groupTangents(const Args& a, const Columns& columns, long long k,
   const auto p = pairAt<PairDetail>(a.g, k, cluster);
   if (!p.ok) return;
   if (a.mask && !a.mask->getPairMask(p.site0, p.site1)) return;
-  const auto w = columns.occupancyOnly
-                   ? WidthGradient{widthOf(a.w, p.dist, p.msd)}
-                   : widthGradient(a.w, p.dist, p.msd, columns.moving,
-                                   columns.widthParameters);
+  constexpr bool debye = std::is_same_v<Args, DebyePairSumArgs>;
+  double scale = 1.0;
+  std::int64_t tag = 0;
+  unsigned weight = 1;
+  if constexpr (debye) {
+    tag =
+      std::int64_t(a.typeofsite[p.site0]) * a.ntypes + a.typeofsite[p.site1];
+    weight = p.weight;
+  }
+  // Key the width by its inputs. The width and all its partial derivatives
+  // are identical for equal distance and projected displacement.
+  const double msd = a.w.kind == PairWidthArgs::Constant ? 0.0 : p.msd;
+  auto gradient = [&] {
+    return columns.occupancyOnly
+             ? WidthGradient{widthOf(a.w, p.dist, msd)}
+             : widthGradient(a.w, p.dist, msd, columns.moving,
+                             columns.widthParameters);
+  };
+  PeakRows* peak = nullptr;
+  WidthGradient single;
+  if (table.direct) {
+    single = gradient();
+    table.single = {p.dist, single.width, tag, weight};
+  } else {
+    ++table.pairs;
+    auto [group, inserted] = table.groups.findOrAdd(p.dist, msd, tag, weight);
+    if (inserted) group.gradient = gradient();
+    peak = &group;
+  }
+  const auto& w = peak ? peak->gradient : single;
+  if constexpr (!debye) {
+    if (w.width <= 0.0) return;
+    scale = a.sfsite[p.site0] * a.sfsite[p.site1] * p.weight;
+  }
+  auto add = [&](size_t j, Tangents t) {
+    if constexpr (!debye) t = {scale * t.dd, scale * t.dw, p.weight * t.da};
+    if (!t.nonzero()) return;
+    if (peak)
+      table.add(*peak, j, t);
+    else
+      table.rows.push_back({output(j), t.dd, t.dw, t.da});
+  };
   PairGradients grad;
   if (columns.moving || columns.tensors) grad.dist = p.r / p.dist;
   if (columns.moving) {
@@ -425,7 +566,7 @@ void groupTangents(const Args& a, const Columns& columns, long long k,
         addSiteTangents(t, bySite[first], a, p, w, grad);
         if (second >= 0) addSiteTangents(t, bySite[second], a, p, w, grad);
       }
-      if (t.nonzero()) groupPair(groups[j], p, w.width, t);
+      add(j, t);
     }
     if (columns.bySite.empty()) return;
   }
@@ -435,10 +576,7 @@ void groupTangents(const Args& a, const Columns& columns, long long k,
     for (const auto& [j, terms] : left) {
       Tangents t{};
       addSiteTangents(t, terms, a, p, w, grad);
-      // A zero scattering factor can still set the order of the peaks
-      // when another pair adds to this occupancy group.
-      if (t.nonzero() || terms.front().kind == Term::Occupancy)
-        groupPair(groups[j], p, w.width, t);
+      add(j, t);
     }
     return;
   }
@@ -452,39 +590,54 @@ void groupTangents(const Args& a, const Columns& columns, long long k,
       addSiteTangents(t, left[l++].terms, a, p, w, grad);
     if (r < right.size() && right[r].column == j)
       addSiteTangents(t, right[r++].terms, a, p, w, grad);
-    if (t.nonzero()) groupPair(groups[j], p, w.width, t);
+    add(j, t);
   }
 }
 
-template <class Args, class GroupPair, class AddPeak>
+template <class Args, class AddPeak>
 void sumDerivatives(const Args& a, int npts,
                     std::span<const PDFDerivativeColumn> columns,
-                    PDFDerivativeIndex& index, const GroupPair& groupPair,
-                    const AddPeak& addPeak) {
+                    PDFDerivativeIndex& index, const AddPeak& addPeak) {
   const long long count = pairCount(a.g);
-  if (!count || !npts) return;
+  if (!count || !npts || columns.empty()) return;
   int workers = workerCount(count);
-  ColumnGroups columnsBySite(columns, std::max(1, a.g.cntsites / workers),
-                             a.g.cntsites);
+  // Slice site sets that touch a substantial fraction of a worker's
+  // share of the pairs. In a serial pass, visit a lone sparse column
+  // by site and share the geometry for a request of several columns.
+  const size_t partialLimit = (32u << 20) / npts;
+  const int sites = a.g.cntsites;
+  const bool fits =
+    workers == 1 || columns.size() <= partialLimit / (workers - 1);
+  int maxSites = sites;
+  if (workers == 1)
+    maxSites = columns.size() == 1 ? sites / 2 : 0;
+  else if (fits)
+    maxSites = sites / workers / 4;
+  ColumnGroups columnsBySite(columns, maxSites, sites);
   auto& global = columnsBySite.global;
+  // Worker zero writes to the result. Limit the other rows to 256 MiB,
+  // even when all columns have lattice or width terms.
+  if (!global.items.empty())
+    workers = std::min(workers, 1 + int(partialLimit / global.items.size()));
   std::vector<const ColumnGroups::SiteGroups::value_type*> local;
   for (const auto& group : columnsBySite.local) local.push_back(&group);
   if (a.g.translations && !local.empty()) index.update(a.g);
   if (global.items.empty()) workers = std::min(workers, int(local.size()));
+  if (workers > 1 && local.empty() && global.common.empty()) {
+    // Estimate the active fraction from the number of site columns.
+    // Each site occurs at either end. Allow twice that share for skew.
+    long long terms = 0;
+    for (const auto& site : global.bySite) terms += site.size();
+    const auto busy = std::min<long long>(sites, 4LL * terms);
+    workers = int((workers * busy + sites - 1) / sites);
+  }
   using PartialRows = std::vector<std::vector<double>>;
   std::vector<PartialRows> partial(workers);
-  auto flush = [&](DerivativeGroups& table, double* out) {
-    for (const auto& g : table.groups())
-      if (g.scale.nonzero()) addPeak(out, g);
-    table.clear();
-  };
-  // Tied sites can keep merging repeated peaks. Limit the size of their
-  // tables when most peaks are distinct.
-  constexpr int chunk = 2048, maxGroups = 512;
   std::atomic<size_t> next{0};
   runWorkers(workers, [&](int worker) {
-    // Separate tables per column keep the value's group key intact.
-    std::vector<DerivativeGroups> groups;
+    // Reserve a fraction of one slice to avoid growing the hash table
+    // repeatedly for common shells. Distinct peaks use only the sample.
+    PeakTable table(std::min<long long>(4096, count / workers / 8 + 1));
     // One worker owns a site set. Internal pairs are visited from their
     // first end only. An image of the same site is already counted twice.
     std::vector<int> member;
@@ -492,12 +645,7 @@ void sumDerivatives(const Args& a, int npts,
       const auto i = next.fetch_add(1, std::memory_order_relaxed);
       if (i >= local.size()) break;
       const auto& [sites, list] = *local[i];
-      if (groups.size() < list.items.size()) groups.resize(list.items.size());
-      auto flushLocal = [&](bool full) {
-        for (size_t j = 0; j < list.items.size(); ++j)
-          if (full || groups[j].groups().size() >= maxGroups)
-            flush(groups[j], list.items[j]->row);
-      };
+      auto output = [&](size_t j) { return list.items[j]->row; };
       long long batch = 0;
       if (sites.size() > 1) {
         if (member.empty()) member.resize(a.g.cntsites, -1);
@@ -512,36 +660,26 @@ void sumDerivatives(const Args& a, int npts,
             if (s0 != site && member[s0] >= 0) return;
             if (s0 == site && s1 != site) other = member[s1];
           }
-          groupTangents<false>(a, list, k, cluster, groups, groupPair, j,
-                               other);
-          ++batch;
-          if (batch % GROUP_BATCH == 0)
-            flushLocal(true);
-          else if (sites.size() > 1 && batch % chunk == 0)
-            flushLocal(false);
+          groupTangents<false>(a, list, k, cluster, table, output, j, other);
+          table.finishPair(output, addPeak);
+          if (++batch % GROUP_BATCH == 0) table.flush(output, addPeak);
         });
       }
       if (sites.size() > 1)
         for (int site : sites) member[site] = -1;
-      flushLocal(true);
+      table.flush(output, addPeak);
     }
 
     if (global.items.empty()) return;
-    groups.resize(global.items.size());
     auto& sums = partial[worker];
     sums.resize(global.items.size());
-    auto flushGlobal = [&](bool full) {
-      for (size_t j = 0; j < global.items.size(); ++j) {
-        const auto size = groups[j].groups().size();
-        if (!size) continue;
-        const auto* item = global.items[j];
-        if (!full && (item->allPairs() || size < maxGroups)) continue;
-        auto& row = sums[j];
-        if (worker && row.empty()) row.resize(npts);
-        flush(groups[j], worker ? row.data() : item->row);
-      }
+    auto output = [&](size_t j) {
+      if (!worker) return global.items[j]->row;
+      auto& row = sums[j];
+      if (row.empty()) row.resize(npts);
+      return row.data();
     };
-    // Global columns have a fixed partition even in a mixed request.
+    // Slice in list order and reduce the partial rows in the same order.
     const auto stride = count / workers, rest = count % workers;
     const auto first = worker * stride + std::min<long long>(worker, rest);
     const auto last = first + stride + (worker < rest);
@@ -549,26 +687,20 @@ void sumDerivatives(const Args& a, int npts,
       const auto end = std::min(begin + GROUP_BATCH, last);
       auto cluster = a.g.translations ? ClusterPair{} : ClusterPair::at(begin);
       for (auto k = begin; k < end; ++k) {
-        groupTangents<true>(a, global, k, cluster, groups, groupPair);
+        groupTangents<true>(a, global, k, cluster, table, output);
         if (!a.g.translations) cluster.next();
-        if (global.tied && (k - begin + 1) % chunk == 0) flushGlobal(false);
+        table.finishPair(output, addPeak);
       }
-      flushGlobal(true);
+      table.flush(output, addPeak);
     }
   });
-  auto reduce = [&](size_t j) {
+  for (size_t j = 0; j < global.items.size(); ++j) {
     double* out = global.items[j]->row;
     for (int w = 1; w < workers; ++w) {
       const auto& row = partial[w][j];
       for (size_t i = 0; i < row.size(); ++i) out[i] += row[i];
     }
-  };
-  // Share the reduction across workers only for many columns.
-  const int n = std::min(workers, 1 + int(global.items.size()) / 8);
-  if (workers > 1 && !global.items.empty())
-    runWorkers(n, [&](int worker) {
-      for (size_t j = worker; j < global.items.size(); j += n) reduce(j);
-    });
+  }
   columnsBySite.copyRepeats(npts);
 }
 
@@ -587,16 +719,10 @@ void pdfDerivativeSum(PDFPairSumArgs& a,
     return;
   }
   const auto window = kernel.gaussianPolyWindow;
-  auto group = [&](DerivativeGroups& groups, const Pair& p, double width,
-                   Tangents t) {
-    if (width <= 0.0) return;
-    const double s = a.sfsite[p.site0] * a.sfsite[p.site1] * p.weight;
-    groups.add(p.dist, width, 0, {s * t.dd, s * t.dw, p.weight * t.da});
+  auto peak = [&](const Peak& g, std::span<DerivativeRow> rows) {
+    addGaussianPeak(a, window, g, rows);
   };
-  auto peak = [&](double* out, const DerivativeGroups::Group& g) {
-    addGaussianPeak(a, window, out, g);
-  };
-  sumDerivatives(a, a.npts, columns, state.derivatives, group, peak);
+  sumDerivatives(a, a.npts, columns, state.derivatives, peak);
 }
 
 void debyeDerivativeSum(DebyePairSumArgs& a,
@@ -619,26 +745,25 @@ void debyeDerivativeSum(DebyePairSumArgs& a,
     return;
   }
   const auto debye = kernel.debyeDerivative;
-  auto group = [&](DerivativeGroups& groups, const Pair& p, double width,
-                   Tangents t) {
-    // Even a pair of zero width contributes when its distance changes.
-    groupDebyePair(a, groups, p, width, t);
-  };
-  auto peak = [&](double* out, const DerivativeGroups::Group& g) {
-    const auto [sd, sw, sa] = g.scale;
-    auto sum = debyeSumArgs(a, out, g, 1.0);
+  auto peak = [&](Peak g, std::span<DerivativeRow> rows) {
+    g.width = fwhmToSigma(g.width);
+    auto sum = debyeSumArgs(a, nullptr, g, 1.0);
     // Only the occupancy derivative survives at an empty end. Its cutoff
     // is the one for unit occupancy, common to this whole type pair.
-    if (sum.occ0 == 0.0 || sum.occ1 == 0.0) {
-      if (sa == 0.0) return;
-      if (sum.occ0 == 0.0) sum.occ0 = 1.0;
-      if (sum.occ1 == 0.0) sum.occ1 = 1.0;
-      debye({sum, sa, 0.0, 0.0});
-      return;
+    const bool empty = sum.occ0 == 0.0 || sum.occ1 == 0.0;
+    if (sum.occ0 == 0.0) sum.occ0 = 1.0;
+    if (sum.occ1 == 0.0) sum.occ1 = 1.0;
+    for (auto [out, sd, sw, sa] : rows) {
+      sum.out = out;
+      if (empty) {
+        if (sa != 0.0) debye({sum, sa, 0.0, 0.0});
+      } else {
+        debye(
+          {sum, sa - sd / g.dist, sd, -sum.dwsigma * sw / PAIR_SIGMA_TO_FWHM});
+      }
     }
-    debye({sum, sa - sd / g.dist, sd, -g.width * sw / PAIR_SIGMA_TO_FWHM});
   };
-  sumDerivatives(a, a.nq, columns, state.derivatives, group, peak);
+  sumDerivatives(a, a.nq, columns, state.derivatives, peak);
 }
 
 }  // namespace kernels

@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <diffpy/Export.hpp>
@@ -164,6 +165,12 @@ class PairGroupsT {
     unsigned weight;
   };
 
+  PairGroupsT() = default;
+  explicit PairGroupsT(std::size_t capacity)
+      : mslots(std::bit_ceil(2 * capacity), -1) {
+    mgroups.reserve(capacity);
+  }
+
   void clear() {
     mgroups.clear();
     mslots.assign(mslots.size(), -1);
@@ -171,6 +178,18 @@ class PairGroupsT {
 
   void add(double dist, double width, std::int64_t tag, Scale scale,
            unsigned weight = 1) {
+    auto [sum, inserted] = findOrAdd(dist, width, tag, weight);
+    if (inserted)
+      sum = scale;
+    else
+      sum += scale;
+  }
+
+  /// Return the accumulator and whether this pair starts a group.
+  /// Derivatives use the projected displacement as the width key so
+  /// they can compute the width and its gradient once per group.
+  std::pair<Scale&, bool> findOrAdd(double dist, double width, std::int64_t tag,
+                                    unsigned weight = 1) {
     const std::uint64_t kd = key(dist);
     const std::uint64_t kw = key(width);
     if (2 * (mgroups.size() + 1) > mslots.size()) this->grow();
@@ -182,12 +201,12 @@ class PairGroupsT {
       Group& group = mgroups[g];
       if (key(group.dist) == kd && key(group.width) == kw && group.tag == tag &&
           group.weight == weight) {
-        group.scale += scale;
-        return;
+        return {group.scale, false};
       }
     }
     mslots[i] = int(mgroups.size());
-    mgroups.push_back({dist, width, tag, scale, weight});
+    mgroups.push_back({dist, width, tag, {}, weight});
+    return {mgroups.back().scale, true};
   }
 
   const std::vector<Group>& groups() const { return mgroups; }

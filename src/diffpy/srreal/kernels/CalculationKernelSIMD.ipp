@@ -131,7 +131,21 @@ struct SIMDKernel {
     return xsimd::select(BB::from_mask((m ^ (m - 1)) >> 1), t, B(0.0));
   }
 
-  template <bool Polynomial, class Args>
+  template <bool Partial>
+  static LIBDIFFPY_KERNEL_INLINE void addPolynomials(
+    const GaussianPolyWindowArgs& a, int i, B peak, B x, int n = 0) {
+    for (int j = 0; j < a.nrows; ++j) {
+      const auto& row = a.rows[j];
+      const B poly =
+        xsimd::fma(x, xsimd::fma(x, B(row.c2), B(row.c1)), B(row.c0));
+      if constexpr (Partial)
+        addProductPartial(row.out + i, peak, poly, n);
+      else
+        addProduct(row.out + i, peak, poly);
+    }
+  }
+
+  template <bool Polynomial, bool Single = false, class Args>
   static void addGaussianWindow(const Args& args) {
     // Vector stores may alias anything, work on a copy of the arguments.
     const Args a = args;
@@ -161,12 +175,12 @@ struct SIMDKernel {
     const B vinvdist(1.0 / a.dist);
     const B vnorm(a.scale * a.peakheight);
     const B one(1.0);
-    B c0, c1, c2, xstep;
-    if constexpr (Polynomial) {
-      c0 = B(a.c0);
-      c1 = B(a.c1);
-      c2 = B(a.c2);
-      xstep = B(wh);
+    const B xstep(wh);
+    B c0, c1, c2;
+    if constexpr (Single) {
+      c0 = B(a.rows[0].c0);
+      c1 = B(a.rows[0].c1);
+      c2 = B(a.rows[0].c2);
     }
     int first = a.ilo, last = a.ihi;
     if (a.cropped)
@@ -186,9 +200,11 @@ struct SIMDKernel {
       // Advance before the loop, the next seeds then do not wait for it.
       steps += B(double(ivec - i));
       for (; i < ivec; i += W) {
-        if constexpr (Polynomial) {
+        if constexpr (Single) {
           const B poly = xsimd::fma(x, xsimd::fma(x, c2, c1), c0);
-          addProduct(a.out + i, g * rscaled, poly);
+          addProduct(a.rows[0].out + i, g * rscaled, poly);
+        } else if constexpr (Polynomial) {
+          addPolynomials<false>(a, i, g * rscaled, x);
         } else {
           addProduct(a.out + i, g, rscaled);
         }
@@ -198,9 +214,11 @@ struct SIMDKernel {
         if constexpr (Polynomial) x += xstep;
       }
       if (i < iend) {
-        if constexpr (Polynomial) {
+        if constexpr (Single) {
           const B poly = xsimd::fma(x, xsimd::fma(x, c2, c1), c0);
-          addProductPartial(a.out + i, g * rscaled, poly, iend - i);
+          addProductPartial(a.rows[0].out + i, g * rscaled, poly, iend - i);
+        } else if constexpr (Polynomial) {
+          addPolynomials<true>(a, i, g * rscaled, x, iend - i);
         } else {
           addProductPartial(a.out + i, g, rscaled, iend - i);
         }
@@ -210,10 +228,14 @@ struct SIMDKernel {
   }
 
   static constexpr GaussianWindow gaussianWindow = addGaussianWindow<false>;
-  static constexpr GaussianPolyWindow gaussianPolyWindow =
-    addGaussianWindow<true>;
+  static void gaussianPolyWindow(const GaussianPolyWindowArgs& a) {
+    if (a.nrows == 1)
+      addGaussianWindow<true, true>(a);
+    else
+      addGaussianWindow<true>(a);
+  }
 
-  template <bool Derivative, class Args>
+  template <bool Derivative, bool FixedDistance = false, class Args>
   static void addDebyeSum(const Args& a) {
     // Debye-Waller factor exp(-alpha kq^2) and its ratio over W steps.
     const double dwstep = a.dwsigma * a.qstep;
@@ -242,7 +264,9 @@ struct SIMDKernel {
       qstep = B(W * a.qstep);
     }
     auto term = [&](B q, B s, B c) {
-      if constexpr (Derivative)
+      if constexpr (FixedDistance)
+        return xsimd::fma(c2 * q, q, c0) * s;
+      else if constexpr (Derivative)
         return xsimd::fma(xsimd::fma(c2 * q, q, c0), s, c1 * q * c);
       else
         return s;
@@ -293,7 +317,12 @@ struct SIMDKernel {
   }
 
   static constexpr DebyeSum debyeSum = addDebyeSum<false>;
-  static constexpr DebyeDerivative debyeDerivative = addDebyeSum<true>;
+  static void debyeDerivative(const DebyeDerivativeArgs& a) {
+    if (a.c1 == 0.0)
+      addDebyeSum<true, true>(a);
+    else
+      addDebyeSum<true>(a);
+  }
 
   static int bondCandidates(const BondCandidatesArgs& a) {
     const B vox(a.ox);

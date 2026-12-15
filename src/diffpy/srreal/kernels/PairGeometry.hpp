@@ -101,6 +101,9 @@ struct ClusterPair {
 
 /// Derivatives also need the vector and the two separate projections.
 template <class Result = Pair>
+#if defined(__GNUC__) && !defined(__CUDACC__)
+[[gnu::always_inline]]
+#endif
 DIFFPY_HOST_DEVICE inline Result pairAt(const PairGeometryArgs& g, long long k,
                                         ClusterPair cluster) {
   Result rv{};
@@ -163,6 +166,9 @@ DIFFPY_HOST_DEVICE inline double sharpenedWidth(double r, double corr,
 }
 
 /// FWHM of the built-in peak width models for one pair.
+#if defined(__GNUC__) && !defined(__CUDACC__)
+[[gnu::always_inline]]
+#endif
 DIFFPY_HOST_DEVICE inline double widthOf(const PairWidthArgs& w, double dist,
                                          double msd) {
   if (w.kind == PairWidthArgs::Constant) return w.width;
