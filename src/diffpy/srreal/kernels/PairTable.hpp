@@ -96,6 +96,7 @@ class DLL_EXPORT PairTable {
   /// Contiguous storage for the arrays read by both CPU and CUDA kernels.
   struct Geometry {
     std::vector<double> pos, posuij, siteuij, trans;
+    std::array<std::uint64_t, 9> transbase{};
     std::vector<unsigned char> anisotropy;
     std::vector<int> multiplicity;
   };
