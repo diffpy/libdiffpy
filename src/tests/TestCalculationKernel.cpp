@@ -16,11 +16,13 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <diffpy/srreal/AtomicStructureAdapter.hpp>
 #include <diffpy/srreal/CalculationKernel.hpp>
@@ -34,6 +36,7 @@
 // The internal kernel header is missing when testing an installed library.
 #if __has_include(<diffpy/srreal/kernels/CalculationKernelImpl.hpp>)
 #include <diffpy/srreal/kernels/CalculationKernelImpl.hpp>
+#include <diffpy/srreal/kernels/PairDerivatives.hpp>
 #define LIBDIFFPY_TEST_KERNEL_INTERNALS 1
 #endif
 
@@ -330,6 +333,231 @@ bool sameUntouched(const QuantityType& actual, const QuantityType& reference,
 
 }  // namespace
 
+TEST_CASE("TestCalculationKernel::test_gaussian_poly_window",
+          "[CalculationKernel]") {
+  using namespace diffpy::srreal::kernels;
+  KernelGuard guard;
+  setCalculationKernel("scalar");
+  const auto& scalar = activeCalculationKernel();
+  GaussianProfile gaussian;
+  CroppedGaussianProfile cropped;
+  cropped.setPrecision(1e-3);
+  const PeakProfile* profiles[] = {&gaussian, &cropped};
+  const std::pair<double, double> peaks[] = {
+    {2.153, 0.086}, {5.719, 0.22}, {101.123, 0.357}};
+  for (const auto* profile : profiles) {
+    for (const auto& [d, w] : peaks) {
+      INFO("profile " << profile->type() << ", dist " << d << ", fwhm " << w);
+      const double step = 0.005;
+      const int n = 625;
+      const int offset = int(d / step) - n / 2;
+      const GaussianWindowArgs args{nullptr,
+                                    3,
+                                    n - 4,
+                                    offset,
+                                    step,
+                                    d,
+                                    w,
+                                    -1.5,
+                                    (*profile)(0.0, w),
+                                    profile == &cropped,
+                                    profile->xboundhi(1.0)};
+      auto window = [&](double dist, double fwhm) {
+        QuantityType out(n);
+        profile->addRDFPeak(out.data(), args.ilo, args.ihi, offset, step, dist,
+                            fwhm, args.scale);
+        return out;
+      };
+      const double h = 1e-5 * w;
+      auto difference = [&](double dd, double dw) {
+        auto plus = window(d + dd, w + dw);
+        const auto minus = window(d - dd, w - dw);
+        for (int i = 0; i < n; ++i) plus[i] = (plus[i] - minus[i]) / (2 * h);
+        return plus;
+      };
+      auto poly = [&](double c0, double c1, double c2) {
+        QuantityType out(n, 0.0);
+        const DerivativeRow row{out.data(), c0, c1, c2};
+        scalar.gaussianPolyWindow({args, &row, 1});
+        return out;
+      };
+      const double b = 4 * std::numbers::ln2 / (w * w);
+      const auto value = poly(1, 0, 0);
+      const auto ddist = poly(-1 / d, 2 * b, 0);
+      const auto dfwhm = poly(-1 / w, 0, 2 * b / w);
+      CHECK(value == window(d, w));
+      CHECK(maxRelativeError(ddist, difference(h, 0)) <= 1e-8);
+      CHECK(maxRelativeError(dfwhm, difference(0, h)) <= 1e-8);
+      if (args.cropped) {
+        const double bound = profile->xboundhi(w);
+        for (int i = 0; i < n; ++i) {
+          const double x = std::abs((args.rlosteps + i) * step - d);
+          // The cutoff must stay between the same grid points for both steps.
+          REQUIRE(std::abs(x - bound) > 2 * h);
+          if (x < bound) continue;
+          CHECK(value[i] == 0.0);
+          CHECK(ddist[i] == 0.0);
+          CHECK(dfwhm[i] == 0.0);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("TestCalculationKernel::test_gaussian_poly_kernels",
+          "[CalculationKernel]") {
+  using namespace diffpy::srreal::kernels;
+  KernelGuard guard;
+  setCalculationKernel("scalar");
+  const auto& scalar = activeCalculationKernel();
+  const double fill = 0.25;
+  for (const auto& name : availableCalculationKernels()) {
+    INFO("kernel " << name);
+    setCalculationKernel(name);
+    const auto& kernel = activeCalculationKernel();
+    auto check = [&](int lo, int hi, double d, double w, bool cropped) {
+      INFO("window [" << lo << ", " << hi << "), dist " << d << ", fwhm " << w
+                      << ", cropped " << cropped);
+      const GaussianWindowArgs peak{nullptr, lo,   hi,  100,     0.01, d,
+                                    w,       -1.5, 2.0, cropped, 1.5};
+      QuantityType a(hi + 11, fill), b = a, c = a;
+      const DerivativeRow rows[] = {{a.data(), 0.4, -1.3, 2.5},
+                                    {b.data(), -3.5, 2.1, 0},
+                                    {c.data(), 0, 0, -0.7}};
+      kernel.gaussianPolyWindow({peak, rows, 3});
+      for (auto row : rows) {
+        const QuantityType actual(row.out, row.out + a.size());
+        QuantityType expected(a.size(), 0.0);
+        row.out = expected.data();
+        if (w > 0.0) scalar.gaussianPolyWindow({peak, &row, 1});
+        // A nonzero starting value reveals whether the kernel adds to it.
+        for (double& y : expected) y += fill;
+        CHECK(maxRelativeError(actual, expected) <= KERNEL_TOLERANCE);
+        CHECK(sameUntouched(actual, expected, fill));
+        QuantityType single(a.size(), fill);
+        row.out = single.data();
+        kernel.gaussianPolyWindow({peak, &row, 1});
+        CHECK(maxRelativeError(single, expected) <= KERNEL_TOLERANCE);
+      }
+    };
+    for (bool cropped : {false, true}) {
+      for (double w : {-0.5, 0.0, 0.12, 0.68}) check(3, 528, 3.657, w, cropped);
+      // Every window length up to 641 points.
+      for (int n = 0; n <= 641; ++n) {
+        const int lo = n % 5;
+        check(lo, lo + n, (100 + lo + n * 0.5 + 0.37) * 0.01,
+              std::max(8, n) * 0.01 / 4, cropped);
+      }
+      // Windows that extend far from the peak.
+      check(0, 2000, 11.0, 0.05, cropped);
+      check(0, 1010, 11.0, 0.05, cropped);
+      check(990, 2000, 11.0, 0.05, cropped);
+      check(1500, 2000, 11.0, 0.05, cropped);
+    }
+    QuantityType out(24, fill);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const DerivativeRow row{out.data(), 1.0, 1.0, 1.0};
+    kernel.gaussianPolyWindow(
+      {{nullptr, 1, 23, 0, 0.01, 0.1, nan, 1.0, 1.0, false, 1.5}, &row, 1});
+    CHECK(out.front() == fill);
+    CHECK(out.back() == fill);
+    for (int i = 1; i < 23; ++i) CHECK(std::isnan(out[i]));
+  }
+}
+
+TEST_CASE("TestCalculationKernel::test_width_gradient", "[CalculationKernel]") {
+  using namespace diffpy::srreal::kernels;
+  using Catch::Matchers::WithinRel;
+  for (const auto kind : {PairWidthArgs::Jeong, PairWidthArgs::DebyeWaller,
+                          PairWidthArgs::Constant}) {
+    INFO("model " << int(kind));
+    const PairWidthArgs w{kind, 0.3, 1.2, 0.07, 0.04, 0.21};
+    const double d = 3.2, msd = 0.017;
+    const auto g = widthGradient(w, d, msd);
+    CHECK(g.width == widthOf(w, d, msd));
+    const double h = 1e-6;
+    auto partial = [&](double PairWidthArgs::* member) {
+      auto plus = w, minus = w;
+      plus.*member += h;
+      minus.*member -= h;
+      return (widthOf(plus, d, msd) - widthOf(minus, d, msd)) / (2 * h);
+    };
+    const double ddist =
+      (widthOf(w, d + h, msd) - widthOf(w, d - h, msd)) / (2 * h);
+    const double dmsd =
+      (widthOf(w, d, msd + h) - widthOf(w, d, msd - h)) / (2 * h);
+    const double tol = 1e-8;
+    CHECK_THAT(g.ddist, WithinRel(ddist, tol));
+    CHECK_THAT(g.dmsd, WithinRel(dmsd, tol));
+    CHECK_THAT(g.ddelta1, WithinRel(partial(&PairWidthArgs::delta1), tol));
+    CHECK_THAT(g.ddelta2, WithinRel(partial(&PairWidthArgs::delta2), tol));
+    CHECK_THAT(g.dqbroad, WithinRel(partial(&PairWidthArgs::qbroad), tol));
+    CHECK_THAT(g.dqbroadsep,
+               WithinRel(partial(&PairWidthArgs::qbroadsep), tol));
+    CHECK_THAT(g.dwidth, WithinRel(partial(&PairWidthArgs::width), tol));
+  }
+}
+
+TEST_CASE("TestCalculationKernel::test_width_gradient_limits",
+          "[CalculationKernel]") {
+  using namespace diffpy::srreal::kernels;
+  auto check = [](const PairWidthArgs& w, double d, double msd, double ddist,
+                  double dqbroadsep) {
+    INFO("model " << int(w.kind) << ", dist " << d << ", msd " << msd);
+    const auto g = widthGradient(w, d, msd);
+    CHECK(g.width == widthOf(w, d, msd));
+    CHECK(g.ddist == ddist);
+    CHECK(g.dmsd == 0.0);
+    CHECK(g.ddelta1 == 0.0);
+    CHECK(g.ddelta2 == 0.0);
+    CHECK(g.dqbroad == 0.0);
+    CHECK(g.dqbroadsep == dqbroadsep);
+    CHECK(g.dwidth == 0.0);
+  };
+  const PairWidthArgs jeong{PairWidthArgs::Jeong, 0, 4, 0, 0.125, 0};
+  // Where the Jeong sharpening factor is not positive the width is zero
+  // and so is every derivative.
+  for (double d : {0.0, 1.0, 2.0}) check(jeong, d, 0.02, 0, 0);
+  for (double msd : {-0.01, 0.0}) {
+    check(jeong, 4.0, msd, 0.125, 4.0);
+    check({PairWidthArgs::DebyeWaller}, 4.0, msd, 0, 0);
+  }
+}
+
+TEST_CASE("TestCalculationKernel::test_lattice_tangent",
+          "[CalculationKernel]") {
+  using namespace diffpy::srreal::kernels;
+  using Catch::Matchers::WithinAbs;
+  using enum LatticeParameter;
+  const LatticeParameter parameters[] = {A, B, C, Alpha, Beta, Gamma};
+  for (bool rotated : {false, true}) {
+    Lattice L;
+    if (rotated) L.setLatBase({2, -2, 1}, {1, 2, 2}, {-2, -1, 2});
+    L.setLatPar(3.2, 4.6, 5.7, 81, 103, 72);
+    for (int k = 0; k < 6; ++k) {
+      INFO("rotated " << rotated << ", parameter " << k);
+      auto shifted = [&](double step) {
+        Lattice rv = L;
+        double p[] = {L.a(), L.b(), L.c(), L.alpha(), L.beta(), L.gamma()};
+        p[k] += step;
+        rv.setLatPar(p[0], p[1], p[2], p[3], p[4], p[5]);
+        return rv;
+      };
+      const double h = 1e-4;
+      const auto plus = shifted(h), minus = shifted(-h);
+      const auto dB = (plus.base() - minus.base()) / (2 * h);
+      const auto expected = R3::prod(L.recbase(), dB);
+      const auto M = latticeTangent(L, parameters[k]);
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+          CHECK_THAT(M(i, j), WithinAbs(expected(i, j), 1e-10));
+      const double dlogv =
+        (std::log(plus.volume()) - std::log(minus.volume())) / (2 * h);
+      CHECK_THAT(M(0, 0) + M(1, 1) + M(2, 2), WithinAbs(dlogv, 2e-10));
+    }
+  }
+}
+
 TEST_CASE("TestCalculationKernel::test_window_lengths", "[CalculationKernel]") {
   using namespace diffpy::srreal::kernels;
   KernelGuard guard;
@@ -404,9 +632,81 @@ TEST_CASE("TestCalculationKernel::test_window_lengths", "[CalculationKernel]") {
               kernel.debyeSum(args);
               CHECK(maxRelativeError(actual, reference) <= KERNEL_TOLERANCE);
               CHECK(sameUntouched(actual, reference, fill));
+
+              // Check both a fixed-distance peak and one with mixed rows.
+              for (double c1 : {0.0, -1.3}) {
+                QuantityType first(hi + padding, fill), second(first);
+                const DerivativeRow rows[] = {{first.data(), 0.4, 0.0, 0.17},
+                                              {second.data(), -0.3, c1, -0.04}};
+                kernel.debyeDerivative({args, rows, 2});
+                for (auto row : rows) {
+                  const QuantityType derivative(row.out,
+                                                row.out + first.size());
+                  std::ranges::fill(reference, fill);
+                  for (int k = lo; k < hi; ++k) {
+                    const double q = k * args.qstep;
+                    const double x = q * args.dist, dwq = args.dwsigma * q;
+                    const double t =
+                      (scale / args.dist) * std::exp(-0.5 * dwq * dwq) *
+                      (args.sf0[k] * args.occ0) * (args.sf1[k] * args.occ1);
+                    if (std::abs(t) <= prec) break;
+                    reference[k] += count * t *
+                                    ((row.c0 + row.c2 * q * q) * std::sin(x) +
+                                     row.c1 * q * std::cos(x));
+                  }
+                  CHECK(maxRelativeError(derivative, reference) <=
+                        KERNEL_TOLERANCE);
+                  CHECK(sameUntouched(derivative, reference, fill));
+                  CHECK(sameUntouched(derivative, actual, fill));
+                  QuantityType single(first.size(), fill);
+                  row.out = single.data();
+                  kernel.debyeDerivative({args, &row, 1});
+                  CHECK(maxRelativeError(single, reference) <=
+                        KERNEL_TOLERANCE);
+                }
+              }
             }
           }
         }
+      }
+    }
+  });
+}
+
+TEST_CASE("TestCalculationKernel::test_long_distance_debye_sine_rows",
+          "[CalculationKernel]") {
+  using namespace diffpy::srreal::kernels;
+  constexpr double dq = std::numbers::pi / 112;
+  constexpr int nq = int(32 / dq) + 1;
+  const QuantityType sf(nq, 1.0);
+  testAllKernels([&] {
+    // A step of 2, 4 or 8 lanes is close to a multiple of pi.
+    for (double dist : {56.0056, 84.0, 98.02}) {
+      const DebyeSumArgs args{nullptr, 1,   nq,  dq,        dist,
+                              0.02,    1.0, 0.0, sf.data(), sf.data()};
+      for (int nrows : {1, 2}) {
+        CAPTURE(dist, nrows);
+        QuantityType first(nq), second(nq);
+        const DerivativeRow rows[] = {{first.data(), 0.4, 0.0, 0.17},
+                                      {second.data(), -0.3, 0.0, -0.04}};
+        activeCalculationKernel().debyeDerivative({args, rows, nrows});
+        // Scale by the amplitude so the bound also holds at sine zeros.
+        long double worst = 0;
+        for (int k = 1; k < nq; ++k) {
+          const long double q = k * static_cast<long double>(dq);
+          const long double dwq = args.dwsigma * q;
+          const auto t = std::exp(-0.5L * dwq * dwq) / dist;
+          const auto sine = std::sin(q * dist);
+          for (int j = 0; j < nrows; ++j) {
+            const auto& row = rows[j];
+            const auto amp = t * (row.c0 + row.c2 * q * q);
+            const auto error =
+              std::abs(row.out[k] - amp * sine) / std::abs(amp);
+            if (!std::isfinite(error)) FAIL("Nonfinite error at Q index " << k);
+            worst = std::max(worst, error);
+          }
+        }
+        CHECK(worst <= KERNEL_TOLERANCE);
       }
     }
   });

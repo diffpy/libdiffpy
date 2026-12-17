@@ -13,6 +13,7 @@
  *
  *****************************************************************************/
 
+#include <bit>
 #include <cmath>
 #include <map>
 #include <typeinfo>
@@ -79,6 +80,36 @@ bool PairTable::supports(const StructureAdapter& stru) {
   return v.periodic;
 }
 
+// The evaluator's diff can sort sites and allocate two index lists. Here
+// even a permutation invalidates the scattering factors by site.
+bool PairTable::matches(const StructureAdapter& a, const StructureAdapter& b) {
+  const auto x = view(a), y = view(b);
+  if (x.hasTranslations() != y.hasTranslations() ||
+      typeid(*x.source) != typeid(*y.source))
+    return false;
+  if (typeid(*x.source) == typeid(CrystalStructureAdapter)) {
+    const auto& c = static_cast<const CrystalStructureAdapter&>(*x.source);
+    const auto& d = static_cast<const CrystalStructureAdapter&>(*y.source);
+    return c == d && c.getSymmetryPrecision() == d.getSymmetryPrecision();
+  }
+  if (x.periodic) return *x.periodic == *y.periodic;
+  if (typeid(*x.source) == typeid(AtomicStructureAdapter))
+    return static_cast<const AtomicStructureAdapter&>(*x.source) ==
+           static_cast<const AtomicStructureAdapter&>(*y.source);
+  return !a.countSites() && !b.countSites();
+}
+
+bool PairTable::usesSymmetry(const StructureAdapter& stru) {
+  const View v = view(stru);
+  return v.hasTranslations() &&
+         typeid(*v.source) == typeid(CrystalStructureAdapter);
+}
+
+const Lattice* PairTable::sourceLattice(const StructureAdapter& stru) {
+  const auto* periodic = view(stru).periodic;
+  return periodic ? &periodic->getLattice() : nullptr;
+}
+
 // Positions, translations and pairs of the structure for the range.
 
 void PairTable::preparePeriodic(const PeriodicStructureAdapter& stru,
@@ -113,17 +144,25 @@ PairGeometryArgs PairTable::geometryArgs(const StructureAdapter& stru,
   rv.translations = v.hasTranslations();
   g.pos.clear();
   g.posuij.clear();
-  g.trans.clear();
   if (rv.translations) {
     this->preparePeriodic(*v.periodic, rmin, rmax);
     for (std::size_t p = 0; p < mcell.pos.size(); ++p) {
       g.pos.insert(g.pos.end(), mcell.pos[p].begin(), mcell.pos[p].end());
       tensor(g.posuij, mcell.uij[p]);
     }
-    for (const auto& mno : mmno) {
-      const auto t =
-        v.periodic->getLattice().cartesian(R3::Vector(mno[0], mno[1], mno[2]));
-      g.trans.insert(g.trans.end(), t.begin(), t.end());
+    // The list of lattice coordinates changes only on a search. Between
+    // searches only the basis can change their Cartesian translations.
+    const auto& lattice = v.periodic->getLattice();
+    const auto base =
+      std::bit_cast<decltype(g.transbase)>(lattice.base().data());
+    if (g.trans.empty() || g.transbase != base) {
+      g.trans.resize(3 * mmno.size());
+      auto out = g.trans.begin();
+      for (const auto& mno : mmno) {
+        const auto t = lattice.cartesian(R3::Vector(mno[0], mno[1], mno[2]));
+        out = std::copy(t.begin(), t.end(), out);
+      }
+      g.transbase = base;
     }
     rv.cntpairs = mpairsite0.size();
     rv.pairsite0 = mpairsite0.data();
@@ -131,6 +170,7 @@ PairGeometryArgs PairTable::geometryArgs(const StructureAdapter& stru,
     rv.pairtrans = mpairtrans.data();
     rv.pairversion = msearches;
   } else {
+    g.trans.clear();
     mcell.sitebegin.resize(cntsites + 1);
     mpossite.resize(cntsites);
     for (int i = 0; i < cntsites; ++i) {
@@ -246,6 +286,7 @@ void PairTable::searchPairs(const PeriodicStructureAdapter& stru,
   mpos0 = cell.pos;
   mbase0 = L.base();
   mmno.clear();
+  mgeometry.trans.clear();
   mpairsite0.clear();
   mpairpos.clear();
   mpairtrans.clear();

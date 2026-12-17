@@ -128,15 +128,8 @@ class DLL_EXPORT PairQuantity : public diffpy::Attributes {
   struct AllPairsState {
     AllPairsState() = default;
     void record(kernels::PairSumStats stats, bool usedDevice);
-    AllPairsState(const AllPairsState& other)
-        : ondevice(other.ondevice), pairs(other.pairs), peaks(other.peaks) {}
-    AllPairsState& operator=(const AllPairsState& other) {
-      pairsum.reset();
-      ondevice = other.ondevice;
-      pairs = other.pairs;
-      peaks = other.peaks;
-      return *this;
-    }
+    AllPairsState(const AllPairsState& other) { *this = other; }
+    DLL_EXPORT AllPairsState& operator=(const AllPairsState& other);
     std::shared_ptr<kernels::PairSumState> pairsum;
     /// The last full sum ran on a GPU.
     bool ondevice = false;

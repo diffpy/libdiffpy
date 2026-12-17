@@ -51,6 +51,7 @@
 #include <diffpy/srreal/BaseDebyeSum.hpp>
 #include <diffpy/srreal/ScatteringFactorTable.hpp>
 #include <diffpy/srreal/PDFEnvelope.hpp>
+#include <diffpy/srreal/PDFParameter.hpp>
 
 #include <diffpy/Export.hpp>
 
@@ -72,6 +73,17 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
   QuantityType getPDF() const;
   QuantityType getRDF() const;
   QuantityType getRDFperR() const;
+
+  /// True if getPDFDerivatives() accepts this parameter now.
+  bool hasPDFDerivative(const PDFParameter&) const noexcept;
+  /// Analytic derivatives of getPDF(), as PDFCalculator::getPDFDerivatives:
+  /// the same parameters and conditions, without the one on the peak
+  /// profile. The derivatives hold fixed the Q grid and, for each pair,
+  /// the Q at which debyeprecision ends its sum.
+  std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);
+
+  /// Derivatives for shared variables, as in PDFCalculator::getPDFDerivatives.
+  std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFVariable>&);
 
   // Q-range configuration
   void setQmin(double);
@@ -107,8 +119,12 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
   virtual bool addAllPairContributions();
 
  private:
+  template <class>
+  friend struct PDFDerivatives;
+
   // methods
-  QuantityType getPDFAtQmin(double qmin) const;
+  QuantityType getPDFAtQmin(double qmin, QuantityType fpad,
+                            const QuantityType& rgrid) const;
   void updateQstep();
   /// complete lower bound extension of the calculated grid
   double rcalclo() const;
@@ -128,6 +144,8 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
   mutable int mrcalclosteps;
   mutable int mrcalchisteps;
   mutable bool mrlimits_are_cached;
+  // Range used by the value, independent of later changes to rstep.
+  double mevaluatedrmin, mevaluatedrmax;
 
   // serialization
   friend class boost::serialization::access;
@@ -146,6 +164,7 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
     if (version >= 1) {
       ar & mrlimits_are_cached;
     }
+    if constexpr (Archive::is_loading::value) mallpairs = {};
   }
 
 };  // class DebyePDFCalculator

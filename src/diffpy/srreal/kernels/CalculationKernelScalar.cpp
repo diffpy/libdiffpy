@@ -24,7 +24,8 @@ namespace kernels {
 
 namespace {
 
-void gaussianWindowScalar(const GaussianWindowArgs& a) {
+template <bool Polynomial, class Args>
+void addGaussianWindow(const Args& a) {
   if (a.fwhm <= 0.0) return;
   int first = a.ilo, last = a.ihi;
   if (a.cropped)
@@ -37,11 +38,30 @@ void gaussianWindowScalar(const GaussianWindowArgs& a) {
     const double y = a.peakheight * exp(-4 * std::numbers::ln2 * xrel * xrel);
     // Normalized by dist instead of r, see PeakProfile::addRDFPeak.
     const double yrdf = y * (x / a.dist + 1);
-    a.out[i] += a.scale * yrdf;
+    if constexpr (Polynomial) {
+      const double peak = a.scale * yrdf;
+      for (int j = 0; j < a.nrows; ++j) {
+        const auto& row = a.rows[j];
+        const double poly = row.c0 + x * (row.c1 + x * row.c2);
+        row.out[i] += peak * poly;
+      }
+    } else {
+      a.out[i] += a.scale * yrdf;
+    }
   }
 }
 
-void debyeSumScalar(const DebyeSumArgs& a) {
+void gaussianPolyWindowScalar(const GaussianPolyWindowArgs& args) {
+  const auto a = args;
+  addGaussianWindow<true>(a);
+}
+
+constexpr GaussianWindow gaussianWindowScalar = addGaussianWindow<false>;
+
+template <bool Derivative, class Args>
+void addDebyeSum(const Args& a) {
+  bool fixed = false;
+  if constexpr (Derivative) fixed = a.fixedDistance();
   for (int kq = a.kqlo; kq < a.kqhi; ++kq) {
     const double q = kq * a.qstep;
     const double dwq = a.dwsigma * q;
@@ -49,8 +69,28 @@ void debyeSumScalar(const DebyeSumArgs& a) {
     const double sinescale = (a.scale / a.dist) * dwscale *
                              (a.sf0[kq] * a.occ0) * (a.sf1[kq] * a.occ1);
     if (fabs(sinescale) <= a.prec) break;
-    a.out[kq] += a.count * sinescale * sin(q * a.dist);
+    const double s = sin(q * a.dist);
+    if constexpr (Derivative) {
+      const double c = fixed ? 0.0 : cos(q * a.dist);
+      const double factor = a.count * sinescale;
+      for (int j = 0; j < a.nrows; ++j) {
+        const auto& row = a.rows[j];
+        const double term = (row.c0 + row.c2 * q * q) * s + row.c1 * q * c;
+        row.out[kq] += factor * term;
+      }
+    } else {
+      a.out[kq] += a.count * sinescale * s;
+    }
   }
+}
+
+constexpr DebyeSum debyeSumScalar = addDebyeSum<false>;
+
+void debyeDerivativeScalar(const DebyeDerivativeArgs& args) {
+  // Keep the window parameters local across output stores. The copy
+  // still points to the caller's rows.
+  const auto a = args;
+  addDebyeSum<true>(a);
 }
 
 int bondCandidatesScalar(const BondCandidatesArgs& a) {
@@ -71,8 +111,9 @@ int bondCandidatesScalar(const BondCandidatesArgs& a) {
 
 const CalculationKernel& scalarCalculationKernel() {
   static constexpr auto kernel =
-    makeCPUKernel<gaussianWindowScalar, debyeSumScalar>("scalar",
-                                                        bondCandidatesScalar);
+    makeCPUKernel<gaussianWindowScalar, gaussianPolyWindowScalar,
+                  debyeSumScalar, debyeDerivativeScalar>("scalar",
+                                                         bondCandidatesScalar);
   return kernel;
 }
 

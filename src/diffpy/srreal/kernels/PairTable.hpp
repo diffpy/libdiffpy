@@ -29,17 +29,20 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <diffpy/Export.hpp>
 #include <diffpy/srreal/R3linalg.hpp>
 #include <diffpy/srreal/forwardtypes.hpp>
-#include <diffpy/srreal/kernels/CalculationKernelImpl.hpp>
+#include <diffpy/srreal/kernels/PairGeometry.hpp>
 
 namespace diffpy {
 namespace srreal {
 
+class Lattice;
 class PeriodicStructureAdapter;
 class PeakWidthModel;
 class PeakProfile;
@@ -54,6 +57,12 @@ class DLL_EXPORT PairTable {
   /// PeriodicStructureAdapter and CrystalStructureAdapter, not of classes
   /// derived from them, also within the nometa and nosymmetry wrappers.
   static bool supports(const StructureAdapter& stru);
+  /// Compare the sites in order, including lattice and symmetry.
+  static bool matches(const StructureAdapter&, const StructureAdapter&);
+  /// Whether the table expands sites into symmetry-equivalent positions.
+  static bool usesSymmetry(const StructureAdapter& stru);
+  /// Lattice of the periodic source even under nosymmetry, null for a cluster.
+  static const Lattice* sourceLattice(const StructureAdapter& stru);
 
   /// Number of searches for the pairs of periodic structures so far.
   int countSearches() const { return msearches; }
@@ -87,6 +96,7 @@ class DLL_EXPORT PairTable {
   /// Contiguous storage for the arrays read by both CPU and CUDA kernels.
   struct Geometry {
     std::vector<double> pos, posuij, siteuij, trans;
+    std::array<std::uint64_t, 9> transbase{};
     std::vector<unsigned char> anisotropy;
     std::vector<int> multiplicity;
   };
@@ -133,10 +143,16 @@ class DLL_EXPORT PairTable {
   Geometry mgeometry;
 };
 
+// Bound the number of pairs grouped before running the windows.
+constexpr long long GROUP_BATCH = 65536;
+int workerCount(long long pairs);
+void runWorkers(int nworkers, const std::function<void(int)>& run);
+
 /// Sums of the scales of the pairs that have the same distance and width.
 ///
 /// Even adjacent floating-point values can straddle a peak or Debye cutoff.
-class PairGroups {
+template <class Scale>
+class PairGroupsT {
  public:
   struct Group {
     double dist;
@@ -145,18 +161,36 @@ class PairGroups {
     /// example by their scattering factors.
     std::int64_t tag;
     /// Sum of the scales of the pairs.
-    double scale;
+    Scale scale;
     /// Multiplicity scale of a single Debye pair, before its precision cutoff.
     unsigned weight;
   };
+
+  PairGroupsT() = default;
+  explicit PairGroupsT(std::size_t capacity)
+      : mslots(std::bit_ceil(2 * capacity), -1) {
+    mgroups.reserve(capacity);
+  }
 
   void clear() {
     mgroups.clear();
     mslots.assign(mslots.size(), -1);
   }
 
-  void add(double dist, double width, std::int64_t tag, double scale,
+  void add(double dist, double width, std::int64_t tag, Scale scale,
            unsigned weight = 1) {
+    auto [sum, inserted] = findOrAdd(dist, width, tag, weight);
+    if (inserted)
+      sum = scale;
+    else
+      sum += scale;
+  }
+
+  /// Return the accumulator and whether this pair starts a group.
+  /// Derivatives use the projected displacement as the width key so
+  /// they can compute the width and its gradient once per group.
+  std::pair<Scale&, bool> findOrAdd(double dist, double width, std::int64_t tag,
+                                    unsigned weight = 1) {
     const std::uint64_t kd = key(dist);
     const std::uint64_t kw = key(width);
     if (2 * (mgroups.size() + 1) > mslots.size()) this->grow();
@@ -168,12 +202,12 @@ class PairGroups {
       Group& group = mgroups[g];
       if (key(group.dist) == kd && key(group.width) == kw && group.tag == tag &&
           group.weight == weight) {
-        group.scale += scale;
-        return;
+        return {group.scale, false};
       }
     }
     mslots[i] = int(mgroups.size());
-    mgroups.push_back({dist, width, tag, scale, weight});
+    mgroups.push_back({dist, width, tag, {}, weight});
+    return {mgroups.back().scale, true};
   }
 
   const std::vector<Group>& groups() const { return mgroups; }
@@ -207,6 +241,35 @@ class PairGroups {
   std::vector<int> mslots;
 };
 
+using PairGroups = PairGroupsT<double>;
+
+/// Group at the precision cutoff of one pair, both for values and tangents.
+template <class Scale>
+void groupDebyePair(const DebyePairSumArgs& a, PairGroupsT<Scale>& groups,
+                    const Pair& p, double width, Scale scale) {
+  const int t0 = a.typeofsite[p.site0], t1 = a.typeofsite[p.site1];
+  const auto typepair = std::int64_t(t0) * a.ntypes + t1;
+  groups.add(p.dist, fwhmToSigma(width), typepair, scale, p.weight);
+}
+
+inline DebyeSumArgs debyeSumArgs(const DebyePairSumArgs& a, double* out,
+                                 const auto& g, double count) {
+  const int t0 = int(g.tag / a.ntypes), t1 = int(g.tag % a.ntypes);
+  return {out,
+          a.kqlo,
+          a.kqhi,
+          a.qstep,
+          g.dist,
+          g.width,
+          double(g.weight),
+          a.prec,
+          a.sf + std::size_t(a.curve[t0]) * a.nq,
+          a.sf + std::size_t(a.curve[t1]) * a.nq,
+          count,
+          a.occupancy[t0],
+          a.occupancy[t1]};
+}
+
 /// Peak width of the built-in models from the values of a bond.
 bool assignPairWidth(PairWidthArgs&, const PeakWidthModel&);
 
@@ -214,10 +277,23 @@ bool assignPairWidth(PairWidthArgs&, const PeakWidthModel&);
 void addProfilePeak(const PeakProfile&, double* out, int npts, int rlosteps,
                     double rstep, double dist, double fwhm, double scale);
 
+/// Pair ranges by site. For periodic structures only the first end is
+/// already in site order. The second range indexes the list via reverse.
+struct PDFDerivativeIndex {
+  void update(const PairGeometryArgs&);
+  std::vector<std::size_t> first, second, reverse;
+  int version = -1;
+};
+
 /// What a calculator keeps for its sums over all pairs.
 struct PairSumState {
   PairTable table;
+  PDFDerivativeIndex derivatives;
+  /// Immutable source for checking derivatives after in-place edits.
+  StructureAdapterConstPtr evaluated;
   PairSumWorkspace* workspaceFor(const CalculationKernel& kernel);
+  /// Inspect the current workspace without selecting a backend.
+  const PairSumWorkspace* workspace() const { return mworkspace.get(); }
 
  private:
   MakeWorkspace mfactory = nullptr;

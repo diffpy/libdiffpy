@@ -17,8 +17,6 @@
  *****************************************************************************/
 
 #include <bit>
-#include <stdexcept>
-#include <sstream>
 #include <cmath>
 #include <cassert>
 #include <typeinfo>
@@ -30,7 +28,6 @@
 #include <diffpy/srreal/kernels/PairTable.hpp>
 #include <diffpy/srreal/kernels/CalculationKernelImpl.hpp>
 #include <diffpy/srreal/StructureAdapter.hpp>
-#include <diffpy/srreal/R3linalg.hpp>
 #include <diffpy/srreal/PDFUtils.hpp>
 #include <diffpy/mathutils.hpp>
 #include <diffpy/validators.hpp>
@@ -54,6 +51,13 @@ bool _initialQstepUpdate(const PDFC* pc) {
   const bool rv = (pc->getStructure() == emptyStructureAdapter()) &&
                   pc->hasDoubleAttr("extendedrmax");
   return rv;
+}
+
+QuantityType withBaseline(const QuantityType& r, QuantityType y,
+                          const PDFBaseline& baseline) {
+  assert(r.size() == y.size());
+  for (size_t i = 0; i < r.size(); ++i) y[i] += baseline(r[i]);
+  return y;
 }
 
 }  // namespace
@@ -143,24 +147,29 @@ QuantityType PDFCalculator::getF() const {
 }
 
 QuantityType PDFCalculator::getExtendedPDF() const {
-  QuantityType rgrid_ext = this->getExtendedRgrid();
+  const auto grid = this->getExtendedRgrid();
+  return this->applyEnvelopes(grid, this->pdfBeforeEnvelopes(grid));
+}
+
+QuantityType PDFCalculator::pdfBeforeEnvelopes(
+  const QuantityType& rgrid_ext) const {
+  auto pdf = withBaseline(
+    rgrid_ext, this->extendedRDFperR(this->value(), rgrid_ext), *mbaseline);
+  return this->filterQRange(std::move(pdf));
+}
+
+QuantityType PDFCalculator::filterQRange(QuantityType pdf) const {
   // Skip FFT when qmax is not specified and qmin does not exclude the
-  // the F(Q=Qstep) point (excluding F(0) == 0 makes no difference to G).
+  // F(Q=Qstep) point (excluding F(0) == 0 makes no difference to G).
   const bool skipfft = !eps_lt(this->getQmax(), M_PI / this->getRstep()) &&
                        !(1 < pdfutils_qminSteps(this));
-  if (skipfft) {
-    QuantityType rdfpr = this->getExtendedRDFperR();
-    QuantityType rdfprb = this->applyBaseline(rgrid_ext, rdfpr);
-    QuantityType pdf = this->applyEnvelopes(rgrid_ext, rdfprb);
-    return pdf;
-  }
+  if (skipfft) return pdf;
   // FFT required here
   // we need a full range PDF to apply termination ripples correctly
-  QuantityType f_ext = this->getExtendedF();
+  auto f_ext = fftgtof(pdf, this->getRstep(), this->getExtendedRmin());
   // zero all F points at Q < Qmin
-  QuantityType::iterator ii_qmin =
-    f_ext.begin() + min(pdfutils_qminSteps(this), int(f_ext.size()));
-  fill(f_ext.begin(), ii_qmin, 0.0);
+  const int nlow = min(pdfutils_qminSteps(this), int(f_ext.size()));
+  if (nlow > 0) fill_n(f_ext.begin(), nlow, 0.0);
   // zero all F points at Q >= Qmax
   assert(pdfutils_qmaxSteps(this) <= int(f_ext.size()));
   QuantityType::iterator ii_qmax = f_ext.begin() + pdfutils_qmaxSteps(this);
@@ -170,39 +179,36 @@ QuantityType PDFCalculator::getExtendedPDF() const {
   assert(this->extendedRmaxSteps() <= int(pdf1.size()));
   pdf1.erase(pdf1.begin() + this->extendedRmaxSteps(), pdf1.end());
   pdf1.erase(pdf1.begin(), pdf1.begin() + this->extendedRminSteps());
-  QuantityType pdf2 = this->applyEnvelopes(rgrid_ext, pdf1);
-  return pdf2;
+  return pdf1;
 }
 
 QuantityType PDFCalculator::getExtendedRDF() const {
+  return this->extendedRDF(this->value());
+}
+
+QuantityType PDFCalculator::extendedRDF(span<const double> sum) const {
+  assert(sum.size() == size_t(this->countCalcPoints()));
   QuantityType rdf(this->countExtendedPoints());
   const double& totocc = mstructure_cache.totaloccupancy;
   double sfavg = this->sfAverage();
   double rdf_scale =
     (totocc * sfavg == 0.0) ? 0.0 : 1.0 / (totocc * sfavg * sfavg);
-  QuantityType::iterator iirdf = rdf.begin();
-  QuantityType::const_iterator iival, iival_last;
-  iival =
-    this->value().begin() + this->extendedRminSteps() - this->rcalcloSteps();
-  iival_last =
-    this->value().begin() + this->extendedRmaxSteps() - this->rcalcloSteps();
-  assert(iival >= this->value().begin());
-  assert(iival_last <= this->value().end());
-  assert(rdf.size() == size_t(iival_last - iival));
-  for (; iirdf != rdf.end(); ++iival, ++iirdf) {
-    *iirdf = *iival * rdf_scale;
-  }
+  const auto offset = this->extendedRminSteps() - this->rcalcloSteps();
+  for (size_t i = 0; i < rdf.size(); ++i) rdf[i] = sum[offset + i] * rdf_scale;
   return rdf;
 }
 
 QuantityType PDFCalculator::getExtendedRDFperR() const {
-  QuantityType rdf_ext = this->getExtendedRDF();
-  QuantityType rgrid_ext = this->getExtendedRgrid();
+  return this->extendedRDFperR(this->value(), this->getExtendedRgrid());
+}
+
+QuantityType PDFCalculator::extendedRDFperR(
+  span<const double> sum, const QuantityType& rgrid_ext) const {
+  QuantityType rdf_ext = this->extendedRDF(sum);
   assert(rdf_ext.size() == rgrid_ext.size());
-  QuantityType::const_iterator ri = rgrid_ext.begin();
-  QuantityType::iterator rdfi = rdf_ext.begin();
-  for (; ri != rgrid_ext.end(); ++ri, ++rdfi) {
-    *rdfi = eps_gt(*ri, 0) ? (*rdfi / *ri) : 0.0;
+  for (size_t i = 0; i < rdf_ext.size(); ++i) {
+    const double r = rgrid_ext[i];
+    rdf_ext[i] = eps_gt(r, 0) ? rdf_ext[i] / r : 0.0;
   }
   return rdf_ext;
 }
@@ -336,15 +342,7 @@ const PeakProfilePtr& PDFCalculator::getPeakProfile() const {
 
 QuantityType PDFCalculator::applyBaseline(const QuantityType& x,
                                           const QuantityType& y) const {
-  assert(x.size() == y.size());
-  QuantityType z = y;
-  const PDFBaseline& baseline = *(this->getBaseline());
-  QuantityType::const_iterator xi = x.begin();
-  QuantityType::iterator zi = z.begin();
-  for (; xi != x.end(); ++xi, ++zi) {
-    *zi += baseline(*xi);
-  }
-  return z;
+  return withBaseline(x, y, *mbaseline);
 }
 
 void PDFCalculator::setBaseline(PDFBaselinePtr baseline) {
@@ -438,24 +436,36 @@ bool PDFCalculator::addAllPairContributions() {
 }
 
 bool PDFCalculator::addAllPairsOfPDF() {
-  // Other peak width models and structures need per-bond evaluation.
   kernels::PDFPairSumArgs args = {};
-  if (!kernels::assignPairWidth(args.w, *this->getPeakWidthModel()) ||
-      !kernels::PairTable::supports(*mstructure))
-    return false;
+  if (this->configurePDFPairSum(args)) return false;
+  const auto& kernel =
+    this->preparePairSum(args, this->rcalclo(), this->rcalchi());
+  mallpairs.record(kernel.pdfPairSum(args), kernel.onDevice);
+  // OPTIMIZED and CHECK already save a snapshot for fast updates.
+  if (this->getEvaluatorType() == BASIC &&
+      typeid(*this) == typeid(PDFCalculator))
+    mallpairs.pairsum->evaluated = mstructure->clone();
+  return true;
+}
+
+// Null on success, otherwise why the calculator needs per-bond evaluation.
+const char* PDFCalculator::configurePDFPairSum(
+  kernels::PDFPairSumArgs& args) const {
+  if (!kernels::assignPairWidth(args.w, *this->getPeakWidthModel()))
+    return "unsupported peak width model";
+  if (!kernels::PairTable::supports(*mstructure))
+    return "unsupported structure adapter";
   const PeakProfile& pkf = *this->getPeakProfile();
   args.cropped = typeid(pkf) == typeid(CroppedGaussianProfile);
-  if (!args.cropped && typeid(pkf) != typeid(GaussianProfile)) return false;
+  if (!args.cropped && typeid(pkf) != typeid(GaussianProfile))
+    return "unsupported peak profile";
   args.height = pkf(0.0, 1.0);
   args.halfboundrel = pkf.xboundhi(1.0);
   args.sfsite = mstructure_cache.sfsite.data();
   args.npts = this->countCalcPoints();
   args.rlosteps = this->rcalcloSteps();
   args.rstep = this->getRstep();
-  const auto& kernel =
-    this->preparePairSum(args, this->rcalclo(), this->rcalchi());
-  mallpairs.record(kernel.pdfPairSum(args), kernel.onDevice);
-  return true;
+  return nullptr;
 }
 
 void PDFCalculator::stashPartialValue() {
@@ -582,7 +592,14 @@ void PDFCalculator::cacheStructureData() {
   mstructure_cache.sfaverage = (totocc == 0.0) ? 0.0 : (totsf / totocc);
   // totaloccupancy
   mstructure_cache.totaloccupancy = totocc;
-  // active occupancy
+  mstructure_cache.activeoccupancy = this->activeOccupancy();
+}
+
+double PDFCalculator::activeOccupancy(span<double> gradient) const {
+  const int cntsites = this->countSites();
+  const double totocc = mstructure_cache.totaloccupancy;
+  assert(gradient.empty() ||
+         (gradient.size() == size_t(cntsites) && totocc > 0));
   double invmasktotal = 0.0;
   for (auto&& ij : minvertpairmask) {
     const int& i = ij.first;
@@ -590,15 +607,25 @@ void PDFCalculator::cacheStructureData() {
     bool outofbounds = (i < 0 || i >= cntsites || j < 0 || j >= cntsites);
     if (outofbounds) continue;
     int sumscale = (i == j) ? 1 : 2;
-    double occij = sumscale * mstructure->siteOccupancy(i) *
-                   mstructure->siteMultiplicity(i) *
-                   mstructure->siteOccupancy(j) *
-                   mstructure->siteMultiplicity(j);
-    invmasktotal += occij;
+    const double oi = mstructure->siteOccupancy(i);
+    const double mi = mstructure->siteMultiplicity(i);
+    const double oj = mstructure->siteOccupancy(j);
+    const double mj = mstructure->siteMultiplicity(j);
+    invmasktotal += sumscale * oi * mi * oj * mj;
+    if (!gradient.empty()) {
+      gradient[i] += sumscale * mi * oj * mj;
+      gradient[j] += sumscale * oi * mi * mj;
+    }
   }
   if (totocc > 0.0) invmasktotal /= totocc;
-  mstructure_cache.activeoccupancy =
-    (mdefaultpairmask) ? (totocc - invmasktotal) : invmasktotal;
+  // Differentiate the inverted pairs' share I / T, including both ends
+  // of a diagonal pair and the change in total occupancy T.
+  for (size_t i = 0; i < gradient.size(); ++i) {
+    const double m = mstructure->siteMultiplicity(i);
+    const double share = (gradient[i] - invmasktotal * m) / totocc;
+    gradient[i] = mdefaultpairmask ? m - share : share;
+  }
+  return mdefaultpairmask ? totocc - invmasktotal : invmasktotal;
 }
 
 void PDFCalculator::cacheRlimitsData() {

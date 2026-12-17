@@ -48,11 +48,29 @@ struct GaussianWindowArgs {
   double halfboundrel;
 };
 
+/// Destination and coefficients of one derivative window.
+struct DerivativeRow {
+  double* out;
+  double c0, c1, c2;
+};
+
+/// Add one Gaussian peak to each row with its own quadratic and output.
+/// The rows supply the output pointers in place of GaussianWindowArgs::out.
+///
+/// For each i in [ilo, ihi), with x, G and the cutoff as in GaussianWindowArgs:
+///     out[i] += scale * G(x, fwhm) * (x / dist + 1) * (c0 + c1*x + c2*x*x)
+/// Nothing is added for fwhm <= 0.
+struct GaussianPolyWindowArgs : GaussianWindowArgs {
+  const DerivativeRow* rows;
+  int nrows;
+};
+
 /// Add count equal pairs to the BaseDebyeSum F(Q) array.
 ///
 /// For kq = kqlo, kqlo + 1, ... while kq < kqhi:
 ///     q = kq * qstep
-///     t = scale * exp(-0.5 * (dwsigma * q)^2) * sf0[kq] * sf1[kq] / dist
+///     t = (scale / dist) * exp(-0.5 * (dwsigma * q)^2)
+///         * (sf0[kq] * occ0) * (sf1[kq] * occ1)
 ///     stop at the first kq where |t| <= prec
 ///     out[kq] += count * t * sin(q * dist)
 /// The sum stops where it does for one pair, so that count pairs add
@@ -70,6 +88,19 @@ struct DebyeSumArgs {
   const double* sf1;
   double count = 1.0;
   double occ0 = 1.0, occ1 = 1.0;
+};
+
+/// With q, t and the cutoff as in DebyeSumArgs, add to each row
+///     count * t * ((c0 + c2*q*q) * sin(q*dist) + c1*q * cos(q*dist)).
+struct DebyeDerivativeArgs : DebyeSumArgs {
+  const DerivativeRow* rows;
+  int nrows;
+
+  bool fixedDistance() const {
+    for (int i = 0; i < nrows; ++i)
+      if (rows[i].c1 != 0.0) return false;
+    return true;
+  }
 };
 
 /// Select candidate bonds from n points by their squared distance.
@@ -198,14 +229,78 @@ struct DebyePairSumArgs : PairSumArgs {
   double prec;
 };
 
+/// A site parameter and its rate of change with respect to a fit variable.
+struct PDFDerivativeTerm {
+  enum Kind { Uiso, Uij, Position, Occupancy } kind;
+  int site = -1;
+  double rate = 1.0;
+  /// Position axis, tensor index (xx, yy, zz, xy, xz, yz).
+  int component = 0;
+  /// Real-space scattering factor before multiplying by site occupancy.
+  double sf = 0.0;
+
+  bool operator==(const PDFDerivativeTerm& t) const {
+    return kind == t.kind && site == t.site && component == t.component &&
+           rate == t.rate && sf == t.sf;
+  }
+};
+
+using DerivativeOffset = decltype(sizeof(0));
+
+/// Pair ranges of the two ends in a periodic list.
+struct DerivativeIndex {
+  const DerivativeOffset *first, *second, *reverse;
+};
+
+constexpr int DERIVATIVE_COLUMNS = 12;
+
+/// Consecutive columns for the same sites. With no sites, each slice
+/// of the full pair list uses structure indices directly.
+struct DerivativeItem {
+  int row, columns, firstSite, sites;
+  DerivativeOffset offset;
+  bool moving = false, tensors = false, widths = false;
+};
+
+/// Changes common to all pairs of a column, in addition to its site terms.
+struct DerivativeCommon {
+  double lattice[9];
+  double delta1, delta2, qbroad, qbroadsep, width;
+  bool hasLattice, hasWidths;
+};
+
+struct DerivativeData {
+  const DerivativeItem* items;
+  const int* sites;
+  /// At each item's offset, one array of term starts per column, with
+  /// one entry per site and a final end offset.
+  const DerivativeOffset* starts;
+  const PDFDerivativeTerm* terms;
+  const DerivativeCommon* common;
+  /// For a sliced item, the columns affected by each site.
+  const unsigned* active;
+  DerivativeIndex index;
+};
+
+struct DerivativeBatch {
+  DerivativeData data;
+  int nitems, nsites, nrows, maxcolumns, slices;
+  DerivativeOffset nstarts, nterms;
+  double* const* rows;
+};
+
 using GaussianWindow = void (*)(const GaussianWindowArgs&);
+using GaussianPolyWindow = void (*)(const GaussianPolyWindowArgs&);
 using DebyeSum = void (*)(const DebyeSumArgs&);
+using DebyeDerivative = void (*)(const DebyeDerivativeArgs&);
 
 struct CalculationKernel {
   /// Name for setCalculationKernel, a string literal.
   const char* name;
   GaussianWindow gaussianWindow;
+  GaussianPolyWindow gaussianPolyWindow;
   DebyeSum debyeSum;
+  DebyeDerivative debyeDerivative;
   int (*bondCandidates)(const BondCandidatesArgs&);
   // Sums over all pairs of a structure.
   // The output is updated only after the sum succeeds.
@@ -213,6 +308,10 @@ struct CalculationKernel {
   PairSumStats (*debyePairSum)(const DebyePairSumArgs&);
   MakeWorkspace makeWorkspace;
   bool onDevice = false;
+  void (*pdfDerivativeSum)(const PDFPairSumArgs&,
+                           const DerivativeBatch&) = nullptr;
+  void (*debyeDerivativeSum)(const DebyePairSumArgs&,
+                             const DerivativeBatch&) = nullptr;
 };
 
 /// The active kernel, exported for the unit tests.
@@ -235,12 +334,15 @@ const CalculationKernel& avx512CalculationKernel();
 const CalculationKernel& neonCalculationKernel();
 
 /// Bind both the per-pair and batch entry points to the same instruction set.
-template <GaussianWindow Gaussian, DebyeSum Debye>
+template <GaussianWindow Gaussian, GaussianPolyWindow Poly, DebyeSum Debye,
+          DebyeDerivative Derivative>
 constexpr CalculationKernel makeCPUKernel(
   const char* name, int (*candidates)(const BondCandidatesArgs&)) {
   return {name,
           Gaussian,
+          Poly,
           Debye,
+          Derivative,
           candidates,
           [](const PDFPairSumArgs& a) { return cpuPDFPairSum(a, Gaussian); },
           [](const DebyePairSumArgs& a) { return cpuDebyePairSum(a, Debye); },
@@ -257,6 +359,11 @@ PairSumStats cudaPDFPairSum(const PDFPairSumArgs&);
 PairSumStats cudaPDFPairSumMixed(const PDFPairSumArgs&);
 PairSumStats cudaDebyePairSum(const DebyePairSumArgs&);
 PairSumStats cudaDebyePairSumMixed(const DebyePairSumArgs&);
+void cudaPDFDerivativeSum(const PDFPairSumArgs&, const DerivativeBatch&);
+void cudaPDFDerivativeSumMixed(const PDFPairSumArgs&, const DerivativeBatch&);
+void cudaDebyeDerivativeSum(const DebyePairSumArgs&, const DerivativeBatch&);
+void cudaDebyeDerivativeSumMixed(const DebyePairSumArgs&,
+                                 const DerivativeBatch&);
 PairSumWorkspace* makeCudaWorkspace();
 
 }  // namespace kernels
