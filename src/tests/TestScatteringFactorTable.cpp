@@ -146,13 +146,12 @@ TEST_CASE_METHOD(TestScatteringFactorTableFixture,
 TEST_CASE_METHOD(TestScatteringFactorTableFixture,
                  "TestScatteringFactorTable::test_SFTElectron",
                  "[ScatteringFactorTable]") {
-  using diffpy::mathutils::DOUBLE_MAX;
   msftb = ScatteringFactorTable::createByType("E");
-  CHECK(DOUBLE_MAX == msftb->lookup("H"));
-  CHECK(DOUBLE_MAX == msftb->lookup("Ra"));
-  CHECK_THAT(3.42104, WithinAbs(msftb->lookup("Na", 1), 1e-5));
-  CHECK_THAT(1.34868, WithinAbs(msftb->lookup("Na", 3), 1e-5));
-  CHECK_THAT(0.832158, WithinAbs(msftb->lookup("Na", 5), 1e-5));
+  CHECK_THAT(0.528564, WithinAbs(msftb->lookup("H"), 1e-5));
+  CHECK_THAT(20.04471, WithinAbs(msftb->lookup("Ra"), 1e-5));
+  CHECK_THAT(3.39692, WithinAbs(msftb->lookup("Na", 1), 1e-5));
+  CHECK_THAT(1.34600, WithinAbs(msftb->lookup("Na", 3), 1e-5));
+  CHECK_THAT(0.831193, WithinAbs(msftb->lookup("Na", 5), 1e-5));
   CHECK_THROWS_AS(msftb->lookup("H4+"), invalid_argument);
   CHECK_THROWS_AS(msftb->lookup("H4+", 3), invalid_argument);
   CHECK("electron" == msftb->clone()->type());
