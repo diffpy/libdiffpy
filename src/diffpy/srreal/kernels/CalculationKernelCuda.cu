@@ -30,7 +30,7 @@
 #include <type_traits>
 #include <vector>
 
-#include <diffpy/srreal/kernels/PairGeometry.hpp>
+#include <diffpy/srreal/kernels/PairTangents.hpp>
 
 namespace diffpy {
 namespace srreal {
@@ -253,69 +253,10 @@ __global__ void pdfPeaks(PairGeometryArgs g, PairWidthArgs w,
 
 // Pair derivatives ------------------------------------------------------------
 
-struct PairDetail : Pair {
-  int pos1;
-  double3 r;
-  double msd0, msd1;
-};
-
-__device__ double component(double3 u, int i) {
-  return i == 0 ? u.x : i == 1 ? u.y : u.z;
-}
-
-__device__ double tensorPartial(double3 u, int i, bool anisotropic) {
-  if (!anisotropic) return i == 0 ? 1.0 : 0.0;
-  if (i < 3) {
-    const double v = component(u, i);
-    return v * v;
-  }
-  return 2 * (i == 5 ? u.y : u.x) * (i == 3 ? u.y : u.z);
-}
-
-/// Transverse part of U*u for the derivative of the projected displacement.
-__device__ double3 transverse(const double* U, double3 u, double msd) {
-  return {U[0] * u.x + U[3] * u.y + U[4] * u.z - msd * u.x,
-          U[3] * u.x + U[1] * u.y + U[5] * u.z - msd * u.y,
-          U[4] * u.x + U[5] * u.y + U[2] * u.z - msd * u.z};
-}
-
-struct Gradients {
-  WidthGradient w;
-  double3 dist, width;
-};
-
-__device__ Gradients gradients(const PairGeometryArgs& g,
-                               const PairWidthArgs& w, const PairDetail& p,
-                               const DerivativeItem& item) {
-  const auto dw = widthGradient(w, p.dist, p.msd, item.moving, item.widths);
-  if (!item.moving && !item.tensors) return {dw, {}, {}};
-  const double3 u{p.r.x / p.dist, p.r.y / p.dist, p.r.z / p.dist};
-  if (!item.moving) return {dw, u, {}};
-  double3 v{dw.ddist * u.x, dw.ddist * u.y, dw.ddist * u.z};
-  if (dw.dmsd != 0 && (g.anisotropy[p.site0] || g.anisotropy[p.site1])) {
-    double3 a{}, b{};
-    if (g.anisotropy[p.site0])
-      a = transverse(g.siteuij + 6LL * p.site0, u, p.msd0);
-    if (g.anisotropy[p.site1])
-      b = transverse(g.posuij + 6LL * p.pos1, u, p.msd1);
-    const double f = 2 / p.dist;
-    v.x += dw.dmsd * (f * (a.x + b.x));
-    v.y += dw.dmsd * (f * (a.y + b.y));
-    v.z += dw.dmsd * (f * (a.z + b.z));
-  }
-  return {dw, u, v};
-}
-
-struct Tangent {
-  double dd, dw, da;
-};
-
-struct DebyeFactors {
-  const int *typeofsite, *curve;
-  const double *occ, *sf;
+struct DebyeFactors : DebyeOccupancies {
+  const int* curve;
+  const double* sf;
   const float* logsf;
-
-  __device__ double occupancy(int site) const { return occ[typeofsite[site]]; }
 
   // At an empty end only the occupancy derivative survives. Its cutoff
   // and scattering factors are those for unit occupancy.
@@ -325,84 +266,42 @@ struct DebyeFactors {
   }
 };
 
-__device__ double occupancyPartial(const double* sfsite,
-                                   const PDFDerivativeTerm& c, int other) {
-  return c.sf * sfsite[other];
-}
-
-__device__ double occupancyPartial(const DebyeFactors& f,
-                                   const PDFDerivativeTerm& c, int other) {
-  if (f.occupancy(other) == 0.) return 0.;
-  const double occ = f.occupancy(c.site);
-  return occ == 0. ? 1. : 1. / occ;
-}
-
-template <class Factors>
-__device__ void addSiteTangents(Tangent& t, const PairGeometryArgs& g,
-                                const PairDetail& p, const Gradients& grad,
-                                const Factors& factors,
-                                const PDFDerivativeTerm* terms,
-                                const size_t* starts, int i) {
-  const int ends = 1 + (p.site0 == p.site1);
-  for (size_t k = starts[i]; k < starts[i + 1]; ++k) {
-    const auto& c = terms[k];
-    switch (c.kind) {
-      case PDFDerivativeTerm::Occupancy: {
-        const int other = p.site0 == c.site ? p.site1 : p.site0;
-        t.da += ends * c.rate * occupancyPartial(factors, c, other);
-        break;
-      }
-      case PDFDerivativeTerm::Uiso:
-        t.dw += grad.w.dmsd * ends * c.rate;
-        break;
-      case PDFDerivativeTerm::Uij:
-        t.dw += grad.w.dmsd * ends * c.rate *
-                tensorPartial(grad.dist, c.component, g.anisotropy[c.site]);
-        break;
-      case PDFDerivativeTerm::Position: {
-        const int sign = (p.site1 == c.site) - (p.site0 == c.site);
-        t.dd += sign * c.rate * component(grad.dist, c.component);
-        t.dw += sign * c.rate * component(grad.width, c.component);
-        break;
-      }
-    }
-  }
-}
-
-__device__ double dot(double3 a, double3 b) {
-  return a.x * b.x + a.y * b.y + a.z * b.z;
+__device__ PairGradients gradients(const PairGeometryArgs& g,
+                                   const PairWidthArgs& w, const PairDetail& p,
+                                   const DerivativeItem& item) {
+  const auto dw = widthGradient(w, p.dist, p.msd, item.moving, item.widths);
+  return pairGradients(g, p, dw, item.moving, item.tensors);
 }
 
 template <class Factors>
 __device__ Tangent pairTangent(const PairGeometryArgs& g, const PairDetail& p,
-                               const Gradients& grad, const Factors& factors,
+                               const PairGradients& grad,
+                               const Factors& factors,
                                const DerivativeData& data,
                                const DerivativeItem& item, int j, int first,
                                int second) {
   Tangent t{};
   if (data.common) {
     const auto& c = data.common[j];
-    if (c.hasLattice) {
-      const double* m = c.lattice;
-      const auto r = p.r;
-      const double3 dr{r.x * m[0] + r.y * m[3] + r.z * m[6],
-                       r.x * m[1] + r.y * m[4] + r.z * m[7],
-                       r.x * m[2] + r.y * m[5] + r.z * m[8]};
-      t.dd = dot(grad.dist, dr);
-      t.dw = dot(grad.width, dr);
-    }
+    if (c.hasLattice) t = latticeTangent(p, grad, c.lattice);
     if (c.hasWidths) {
-      const auto& w = grad.w;
-      t.dw += c.delta1 * w.ddelta1 + c.delta2 * w.ddelta2 +
-              c.qbroad * w.dqbroad + c.qbroadsep * w.dqbroadsep +
-              c.width * w.dwidth;
+      // Device columns combine rates before applying the width gradient.
+      const WidthTerm widths[] = {{&WidthGradient::ddelta1, c.delta1},
+                                  {&WidthGradient::ddelta2, c.delta2},
+                                  {&WidthGradient::dqbroad, c.qbroad},
+                                  {&WidthGradient::dqbroadsep, c.qbroadsep},
+                                  {&WidthGradient::dwidth, c.width}};
+      t.dw += widthTangent(grad.w, widths, 5);
     }
   }
   const size_t n = item.sites ? item.sites : g.cntsites;
   const auto* starts = data.starts + item.offset + j * (n + 1);
-  addSiteTangents(t, g, p, grad, factors, data.terms, starts, first);
-  if (second >= 0)
-    addSiteTangents(t, g, p, grad, factors, data.terms, starts, second);
+  auto addSite = [&](int i) {
+    addSiteTangents(t, g, p, grad, factors, data.terms, starts[i],
+                    starts[i + 1]);
+  };
+  addSite(first);
+  if (second >= 0) addSite(second);
   return t;
 }
 
@@ -886,7 +785,7 @@ __global__ void debyeDerivativePairs(PairGeometryArgs g, PairWidthArgs w,
     const int j = __ffs(columns) - 1;
     auto t = pairTangent(g, p, grad, f, data, item, j, first, second);
     if (empty) t.dd = t.dw = 0.;
-    if (t.dd == 0. && t.dw == 0. && t.da == 0.) continue;
+    if (!t.nonzero()) continue;
     coefficients[index + j * chunk.count * gridDim.y] = {
       Real(t.da - t.dd / p.dist), Real(t.dd),
       Real(-sigma * t.dw / PAIR_SIGMA_TO_FWHM)};
@@ -1144,7 +1043,7 @@ DebyeFactors uploadFactors(const DebyePairSumArgs& job, DeviceState& m) {
     logsf[i] = (float)std::log(std::fabs(job.sf[i]));
   }
   const float* dlogsf = m.logsf.upload(logsf.data(), logsf.size());
-  return {typeofsite, curve, occ, sf, dlogsf};
+  return {{typeofsite, occ}, curve, sf, dlogsf};
 }
 
 int debyeTileSize(const DebyePairSumArgs& job) {

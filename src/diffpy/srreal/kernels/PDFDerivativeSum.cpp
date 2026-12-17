@@ -10,13 +10,12 @@
  *****************************************************************************/
 
 #include <algorithm>
-#include <atomic>
+#include <cassert>
 #include <map>
-#include <memory>
 #include <numbers>
 #include <numeric>
+#include <thread>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -30,20 +29,6 @@ namespace kernels {
 
 namespace {
 
-/// Sum the tangents before evaluating a group.
-struct Tangents {
-  double dd, dw, da = 0.0;
-
-  bool nonzero() const { return dd != 0.0 || dw != 0.0 || da != 0.0; }
-
-  Tangents& operator+=(const Tangents& other) {
-    dd += other.dd;
-    dw += other.dw;
-    da += other.da;
-    return *this;
-  }
-};
-
 /// Distance and width in the units of the width model. The type pair and
 /// multiplicity distinguish Debye terms with different precision cutoffs.
 struct Peak {
@@ -52,175 +37,51 @@ struct Peak {
   unsigned weight;
 };
 
-/// An offset into a block of tangents or the head of a sparse list.
-/// List links use one-based indices so zero ends the list.
-struct PeakRows {
-  WidthGradient gradient;
-  size_t head = 0;
-  using Index = std::unordered_map<size_t, size_t>;
-  std::unique_ptr<Index> index;
-};
-
+// Each distinct peak has one dense block in column order. In streaming
+// mode only the rows for the current pair are present.
 struct PeakTable {
-  struct Entry {
-    Tangents sum;
-    size_t column, next;
+  struct Block {
+    WidthGradient gradient;
+    size_t offset;
   };
 
-  explicit PeakTable(size_t capacity) : groups(capacity), initial(capacity) {}
-
-  PairGroupsT<PeakRows> groups;
-  const size_t initial;
-  size_t slots = 0;
-  std::vector<Tangents> blocks;
-  std::vector<Entry> entries;
-  // The three sums become the window coefficients when the peak renders.
+  PairGroupsT<Block> groups;
+  std::vector<Tangent> blocks;
   std::vector<DerivativeRow> rows;
-  int pairs = 0;
-  bool direct = false;
-  Peak single{};
 
-  // Small passes can index the tangents by column directly. A wide pass
-  // only stores the columns each shell touches.
-  void start(size_t columns) {
-    slots = columns <= 8 ? columns : 0;
-    if (slots)
-      blocks.reserve(initial * slots);
-    else
-      entries.reserve(initial);
-  }
-
-  // For shells shared by many sites, index the list so the cost of a
-  // lookup stays independent of the number of other columns in the shell.
-  void addIndexed(PeakRows& peak, size_t j, Tangents t) {
-    if (!peak.index) {
-      peak.index = std::make_unique<PeakRows::Index>();
-      for (size_t k = peak.head; k; k = entries[k - 1].next)
-        peak.index->emplace(entries[k - 1].column, k);
-    }
-    auto [it, inserted] = peak.index->try_emplace(j, entries.size() + 1);
+  Block& open(double dist, double msd, std::int64_t tag, unsigned weight,
+              size_t columns, const auto& gradient) {
+    auto [peak, inserted] = groups.findOrAdd(dist, msd, tag, weight);
     if (inserted) {
-      entries.push_back({t, j, peak.head});
-      peak.head = entries.size();
-    } else {
-      entries[it->second - 1].sum += t;
+      peak.gradient = gradient();
+      peak.offset = blocks.size();
+      blocks.resize(peak.offset + columns);
     }
+    return peak;
   }
 
-  void add(PeakRows& peak, size_t j, Tangents t) {
-    if (peak.index) return addIndexed(peak, j, t);
-    int scanned = 0;
-    for (size_t k = peak.head; k; k = entries[k - 1].next) {
-      auto& row = entries[k - 1];
-      if (row.column == j) {
-        row.sum += t;
-        return;
-      }
-      if (++scanned == 8) return addIndexed(peak, j, t);
-    }
-    entries.push_back({t, j, peak.head});
-    peak.head = entries.size();
+  void collect(size_t j, const Tangent& t, const auto& output) {
+    if (t.nonzero()) rows.push_back({output(j), t.dd, t.dw, t.da});
   }
 
-  void flush(const auto& output, const auto& render) {
+  void render(const Peak& peak, const auto& addPeak) {
+    if (!rows.empty()) addPeak(peak, std::span(rows));
+    rows.clear();
+  }
+
+  void flush(size_t columns, const auto& output, const auto& addPeak) {
     for (const auto& g : groups.groups()) {
-      rows.clear();
-      auto collect = [&](size_t j, const Tangents& sum) {
-        if (sum.nonzero()) rows.push_back({output(j), sum.dd, sum.dw, sum.da});
-      };
-      if (slots) {
-        for (size_t j = 0; j < slots; ++j) collect(j, blocks[g.scale.head + j]);
-      } else {
-        for (size_t k = g.scale.head; k; k = entries[k - 1].next) {
-          const auto& entry = entries[k - 1];
-          collect(entry.column, entry.sum);
-        }
-      }
-      if (!rows.empty())
-        render(Peak{g.dist, g.scale.gradient.width, g.tag, g.weight},
-               std::span(rows));
+      for (size_t j = 0; j < columns; ++j)
+        collect(j, blocks[g.scale.offset + j], output);
+      render({g.dist, g.scale.gradient.width, g.tag, g.weight}, addPeak);
     }
     groups.clear();
     blocks.clear();
-    entries.clear();
-    rows.clear();
-    pairs = 0;
-    direct = false;
-  }
-
-  // Sample accepted pairs, so a sparse column or a mask cannot hide misses.
-  // When most peaks are distinct, stream the rest of the batch directly.
-  void finishPair(const auto& output, const auto& render) {
-    constexpr int sample = 512;
-    if (direct) {
-      if (!rows.empty()) render(single, std::span(rows));
-      rows.clear();
-    } else if (pairs == sample && groups.groups().size() >= 3 * sample / 4) {
-      flush(output, render);
-      direct = true;
-    } else if (blocks.size() + entries.size() >= GROUP_BATCH) {
-      flush(output, render);
-    }
   }
 };
-
-/// Gradients with respect to the pair vector, shared by all moving columns.
-struct PairGradients {
-  R3::Vector dist, width;
-};
-
-/// As in siteMSD, an isotropic tensor contributes only its xx element.
-double tensorPartial(const R3::Vector& u, int component, bool anisotropic) {
-  if (!anisotropic) return component == 0 ? 1.0 : 0.0;
-  constexpr int axes[][2] = {{0, 0}, {1, 1}, {2, 2}, {0, 1}, {0, 2}, {1, 2}};
-  const auto [i, j] = axes[component];
-  return (i == j ? 1 : 2) * u[i] * u[j];
-}
 
 using Term = PDFDerivativeTerm;
 using Terms = std::span<const Term>;
-
-double occupancyPartial(const PDFPairSumArgs& a, const Term& c, int other) {
-  return c.sf * a.sfsite[other];
-}
-
-double occupancyPartial(const DebyePairSumArgs& a, const Term& c, int other) {
-  if (a.occupancy[a.typeofsite[other]] == 0.0) return 0.0;
-  const double occ = a.occupancy[a.typeofsite[c.site]];
-  return occ == 0.0 ? 1.0 : 1.0 / occ;
-}
-
-#ifdef __GNUC__
-[[gnu::always_inline]]
-#endif
-inline void addSiteTangents(Tangents& t, Terms terms, const auto& a,
-                            const PairDetail& p, const WidthGradient& w,
-                            const PairGradients& grad) {
-  // An image of the same site contributes at both ends.
-  const int ends = 1 + (p.site0 == p.site1);
-  for (const auto& c : terms) {
-    switch (c.kind) {
-      case Term::Occupancy: {
-        const int other = p.site0 == c.site ? p.site1 : p.site0;
-        t.da += ends * c.rate * occupancyPartial(a, c, other);
-        break;
-      }
-      case Term::Uiso:
-        t.dw += w.dmsd * ends * c.rate;
-        break;
-      case Term::Uij:
-        t.dw += w.dmsd * ends * c.rate *
-                tensorPartial(grad.dist, c.component, a.g.anisotropy[c.site]);
-        break;
-      case Term::Position: {
-        const int sign = (p.site1 == c.site) - (p.site0 == c.site);
-        t.dd += sign * c.rate * grad.dist[c.component];
-        t.dw += sign * c.rate * grad.width[c.component];
-        break;
-      }
-    }
-  }
-}
 
 void addGaussianPeak(const PDFPairSumArgs& a, GaussianPolyWindow window,
                      const Peak& g, std::span<DerivativeRow> rows) {
@@ -242,9 +103,10 @@ void addGaussianPeak(const PDFPairSumArgs& a, GaussianPolyWindow window,
 
 }  // namespace
 
-void PDFDerivativeColumn::reduce(size_t npts) const {
-  for (const auto* partial : partials)
+void PDFDerivativeOutput::reduce(size_t npts) {
+  for (const auto& partial : partials)
     for (size_t i = 0; i < npts; ++i) row[i] += partial[i];
+  partials.clear();
 }
 
 // Stable counting sort by the second site. A pair with its own image
@@ -274,25 +136,12 @@ void PDFDerivativeIndex::update(const PairGeometryArgs& g) {
 
 namespace {
 
-// Visit a site's pairs in list order regardless of the number of workers.
-template <class Visit>
-void visitSite(const PairGeometryArgs& g, const PDFDerivativeIndex& idx,
-               int site, const Visit& visit) {
-  if (g.translations) {
-    for (size_t k = idx.first[site]; k < idx.first[site + 1]; ++k)
-      visit(k, ClusterPair{});
-    for (size_t k = idx.second[site]; k < idx.second[site + 1]; ++k)
-      visit(idx.reverse[k], ClusterPair{});
-  } else {
-    // For the implicit triangle only the two sites matter.
-    for (int j = 0; j < site; ++j) visit(0, ClusterPair{site, j});
-    for (int i = site + 1; i < g.cntsites; ++i) visit(0, ClusterPair{i, site});
-  }
-}
-
-/// Columns that visit the same pairs. Local site indices are offsets in
-/// the sorted site set. In the all-pairs pass they are structure indices.
+/// Columns that visit the same pairs. Common columns touch every pair.
 struct Columns {
+  struct Item {
+    const PDFDerivativeColumn& input;
+    PDFDerivativeOutput& output;
+  };
   struct Site {
     size_t column;
     Terms terms;
@@ -300,26 +149,25 @@ struct Columns {
   struct Common {
     size_t column;
     std::vector<Terms> bySite;
-    // A rate at every site for a common position or isotropic column.
-    std::vector<double> rates;
   };
-  std::vector<const PDFDerivativeColumn*> items;
-  std::vector<std::vector<Site>> bySite;
+  std::vector<Item> items;
+  std::map<int, std::vector<Site>> bySite;
   std::vector<Common> common;
   bool moving = false, tensors = false;
   bool occupancyOnly = true, widthParameters = false;
 
-  const PDFDerivativeColumn* add(const PDFDerivativeColumn& c) {
-    for (const auto* item : items)
-      if (item->terms == c.terms && item->lattice == c.lattice &&
-          item->widths == c.widths)
-        return item;
-    items.push_back(&c);
+  PDFDerivativeOutput* add(const PDFDerivativeColumn& c,
+                           PDFDerivativeOutput& out) {
+    for (const auto& [input, output] : items)
+      if (input.terms == c.terms && input.lattice == c.lattice &&
+          input.widths == c.widths)
+        return &output;
+    items.push_back({c, out});
     return nullptr;
   }
 
-  void index(size_t j, size_t siteCount, int nsites = 0) {
-    const auto& c = *items[j];
+  void index(size_t j, size_t siteCount, int nsites) {
+    const auto& c = items[j].input;
     const bool dense = c.allPairs() || siteCount == size_t(nsites);
     moving |= c.lattice.has_value();
     occupancyOnly &= !c.allPairs();
@@ -331,23 +179,8 @@ struct Columns {
     }
     // Only columns touching every pair need a direct lookup by both ends.
     if (dense) {
-      common.push_back({j, {}, {}});
-      if (c.terms.empty()) return;
-      const auto& first = c.terms.front();
-      if (!c.allPairs() && c.terms.size() == siteCount &&
-          (first.kind == Term::Uiso || first.kind == Term::Position) &&
-          std::ranges::all_of(c.terms, [&](const Term& t) {
-            return t.kind == first.kind && t.component == first.component;
-          })) {
-        auto& rates = common.back().rates;
-        rates.reserve(siteCount);
-        for (const auto& term : c.terms) rates.push_back(term.rate);
-        return;
-      }
-      common.back().bySite.resize(nsites);
-    } else if (bySite.empty())
-      bySite.resize(nsites ? nsites : siteCount);
-    size_t pos = 0;
+      common.push_back({j, std::vector<Terms>(c.terms.empty() ? 0 : nsites)});
+    }
     Terms rest = c.terms;
     while (!rest.empty()) {
       const int site = rest.front().site;
@@ -355,12 +188,10 @@ struct Columns {
         rest, [site](const Term& t) { return t.site != site; });
       Terms terms(rest.begin(), end);
       rest = {end, rest.end()};
-      if (dense) {
+      if (dense)
         common.back().bySite[site] = terms;
-      } else {
-        const size_t index = nsites ? site : pos++;
-        bySite[index].push_back({j, terms});
-      }
+      else
+        bySite[site].push_back({j, terms});
     }
   }
 };
@@ -370,27 +201,32 @@ struct ColumnGroups {
   using SiteGroups = std::map<std::vector<int>, Columns>;
   SiteGroups local;
   Columns global;
-  using Column = const PDFDerivativeColumn*;
-  std::vector<std::pair<Column, Column>> repeats;
+  std::vector<std::pair<PDFDerivativeOutput*, PDFDerivativeOutput*>> repeats;
 
-  ColumnGroups(std::span<const PDFDerivativeColumn> columns, size_t maxSites,
+  ColumnGroups(std::span<const PDFDerivativeColumn> columns,
+               std::span<PDFDerivativeOutput> outputs, size_t maxSites,
                int cpuSites = 0) {
-    for (const auto& c : columns) {
+    assert(columns.size() == outputs.size());
+    for (size_t i = 0; i < columns.size(); ++i) {
+      const auto& c = columns[i];
       std::vector<int> sites;
       for (const auto& t : c.terms)
         if (sites.empty() || sites.back() != t.site) sites.push_back(t.site);
-      const bool shared = c.allPairs() || sites.size() > maxSites;
+      const bool shared = c.shared(sites.size(), maxSites);
       auto& group = shared ? global : local[sites];
-      if (const auto* source = group.add(c))
-        repeats.emplace_back(&c, source);
+      if (auto* source = group.add(c, outputs[i]))
+        repeats.emplace_back(&outputs[i], source);
       else if (cpuSites)
-        group.index(group.items.size() - 1, sites.size(),
-                    shared ? cpuSites : 0);
+        group.index(group.items.size() - 1, sites.size(), cpuSites);
     }
   }
 
   void copyRepeats(int npts) const {
-    for (auto [to, from] : repeats) std::copy_n(from->row, npts, to->row);
+    for (auto [to, from] : repeats) {
+      // Reduce the source once before its copies transform independently.
+      from->reduce(npts);
+      std::copy_n(from->row, npts, to->row);
+    }
   }
 };
 
@@ -405,12 +241,12 @@ struct FlatColumns {
   std::vector<double*> rows;
   int maxcolumns = 0;
 
-  void add(const PDFDerivativeColumn& c, std::span<const int> group,
-           int nsites) {
+  void add(const PDFDerivativeColumn& c, double* row,
+           std::span<const int> group, int nsites) {
     auto& item = items.back();
     const unsigned bit = 1u << item.columns++;
     maxcolumns = std::max(maxcolumns, item.columns);
-    rows.push_back(c.row);
+    rows.push_back(row);
     if (group.empty()) {
       auto& d = common.emplace_back();
       active.resize(nsites);
@@ -470,24 +306,27 @@ struct FlatColumns {
 template <class Sum>
 void sumDeviceDerivatives(const PairGeometryArgs& g, int npts, int maxSites,
                           std::span<const PDFDerivativeColumn> columns,
+                          std::span<PDFDerivativeOutput> outputs,
                           PDFDerivativeIndex& index, const Sum& sum) {
   const auto count = pairCount(g);
   if (!count || !npts) return;
   // Visit a few sites directly. Spread larger sets over slices.
-  ColumnGroups groups(columns, maxSites);
+  ColumnGroups groups(columns, outputs, maxSites);
   DerivativeIndex ranges{};
   if (g.translations && !groups.local.empty()) {
     index.update(g);
     ranges = {index.first.data(), index.second.data(), index.reverse.data()};
   }
-  // Up to 64 MiB of results and 192 MiB of partial rows, or one long row.
   // Fix the partition even for a request of just one all-pairs column.
   // Twelve quadratics and a peak per lane fit in 48 KiB per block.
   constexpr int capacity = DERIVATIVE_COLUMNS;
-  const int rowLimit = std::clamp((8 << 20) / npts, 1, 8192);
-  const int partialLimit = std::max(1, (24 << 20) / npts);
+  const int rowLimit = std::clamp(
+    int(DEVICE_RESULT_BYTES / sizeof(double)) / npts, 1, DEVICE_ROW_LIMIT);
+  const int partialLimit =
+    std::max(1, int(DEVICE_PARTIAL_BYTES / sizeof(double)) / npts);
   const int slices = int(std::min<long long>(
-    (count + 31) / 32, std::clamp(partialLimit / capacity, 1, 1024)));
+    (count + (DEVICE_SLICE_PAIRS - 1)) / DEVICE_SLICE_PAIRS,
+    std::clamp(partialLimit / capacity, 1, DEVICE_SLICE_LIMIT)));
   FlatColumns batch;
   auto append = [&](std::span<const int> sites, const Columns& list) {
     const bool global = sites.empty();
@@ -495,13 +334,12 @@ void sumDeviceDerivatives(const PairGeometryArgs& g, int npts, int maxSites,
     const int limit =
       global ? std::min({capacity, rowLimit, partialLimit / slices}) : rowLimit;
     bool newItem = true;
-    for (const auto* c : list.items) {
+    for (const auto& [c, output] : list.items) {
       // Bound metadata too, allowing at least one column of any size.
-      constexpr size_t maxEntries = 1 << 20;
       if (!batch.rows.empty() &&
           (int(batch.rows.size()) == limit ||
-           batch.terms.size() + c->terms.size() > maxEntries ||
-           batch.starts.size() + nsites + 1 > maxEntries)) {
+           batch.terms.size() + c.terms.size() > DEVICE_ENTRY_LIMIT ||
+           batch.starts.size() + nsites + 1 > DEVICE_ENTRY_LIMIT)) {
         batch.flush(ranges, global ? slices : 1, sum);
         newItem = true;
       }
@@ -512,7 +350,7 @@ void sumDeviceDerivatives(const PairGeometryArgs& g, int npts, int maxSites,
         batch.sites.insert(batch.sites.end(), sites.begin(), sites.end());
         newItem = false;
       }
-      batch.add(*c, sites, nsites);
+      batch.add(c, output.row, sites, nsites);
     }
   };
   for (const auto& [sites, list] : groups.local) append(sites, list);
@@ -522,22 +360,13 @@ void sumDeviceDerivatives(const PairGeometryArgs& g, int npts, int maxSites,
   groups.copyRepeats(npts);
 }
 
-ClusterPair pairSites(const PairGeometryArgs& g, long long k,
-                      ClusterPair cluster) {
-  if (!g.translations) return cluster;
-  return {g.pairsite0[k], g.possite[g.pairpos[k]]};
-}
+using SiteColumns = std::span<const Columns::Site>;
 
-template <bool Global, class Args>
-void groupTangents(const Args& a, const Columns& columns, long long k,
+template <bool Merge, class Args>
+void groupTangents(const Args& a, const Columns& columns,
+                   std::span<const SiteColumns> bySite, long long k,
                    ClusterPair cluster, PeakTable& table, const auto& output,
-                   int first = -1, int second = -1) {
-  if constexpr (Global) {
-    if (columns.common.empty()) {
-      const auto [i, j] = pairSites(a.g, k, cluster);
-      if (columns.bySite[i].empty() && columns.bySite[j].empty()) return;
-    }
-  }
+                   const auto& addPeak) {
   const auto p = pairAt<PairDetail>(a.g, k, cluster);
   if (!p.ok) return;
   if (a.mask && !a.mask->getPairMask(p.site0, p.site1)) return;
@@ -559,284 +388,229 @@ void groupTangents(const Args& a, const Columns& columns, long long k,
              : widthGradient(a.w, p.dist, msd, columns.moving,
                              columns.widthParameters);
   };
-  PeakRows* peak = nullptr;
-  WidthGradient single;
-  if (table.direct) {
-    single = gradient();
-    table.single = {p.dist, single.width, tag, weight};
-  } else {
-    ++table.pairs;
-    auto [group, inserted] = table.groups.findOrAdd(p.dist, msd, tag, weight);
-    if (inserted) {
-      group.gradient = gradient();
-      if (table.slots) {
-        group.head = table.blocks.size();
-        table.blocks.resize(group.head + table.slots);
-      }
-    }
-    peak = &group;
-  }
-  const auto& w = peak ? peak->gradient : single;
+  auto* peak = Merge ? &table.open(p.dist, msd, tag, weight,
+                                   columns.items.size(), gradient)
+                     : nullptr;
+  const auto w = Merge ? peak->gradient : gradient();
   if constexpr (!debye) {
     if (w.width <= 0.0) return;
     scale = a.sfsite[p.site0] * a.sfsite[p.site1] * p.weight;
   }
-  Tangents* block =
-    peak && table.slots ? table.blocks.data() + peak->head : nullptr;
-  auto add = [&](size_t j, Tangents t) {
+  auto add = [&](size_t j, Tangent t) {
     if constexpr (!debye) t = {scale * t.dd, scale * t.dw, p.weight * t.da};
-    if (block)
-      block[j] += t;
-    else if (t.nonzero()) {
-      if (peak)
-        table.add(*peak, j, t);
-      else
-        table.rows.push_back({output(j), t.dd, t.dw, t.da});
-    }
+    if constexpr (Merge)
+      table.blocks[peak->offset + j] += t;
+    else
+      table.collect(j, t, output);
   };
-  PairGradients grad;
-  if (columns.moving || columns.tensors) grad.dist = p.r / p.dist;
-  if (columns.moving) {
-    grad.width = w.ddist * grad.dist;
-    if (w.dmsd != 0.0 && (a.g.anisotropy[p.site0] || a.g.anisotropy[p.site1]))
-      grad.width += w.dmsd * msdGradient(a.g, p, grad.dist);
-  }
-  if constexpr (Global) {
-    first = p.site0;
-    second = p.site0 == p.site1 ? -1 : p.site1;
-    for (const auto& [j, bySite, rates] : columns.common) {
-      const auto& c = *columns.items[j];
-      Tangents t{};
-      if (!rates.empty()) {
-        const auto& term = c.terms.front();
-        const double r0 = rates[first], r1 = rates[p.site1];
-        if (term.kind == Term::Uiso) {
-          t.dw = w.dmsd * r0 + w.dmsd * r1;
-        } else {
-          const int axis = term.component;
-          t.dd = r1 * grad.dist[axis] - r0 * grad.dist[axis];
-          t.dw = r1 * grad.width[axis] - r0 * grad.width[axis];
-        }
-        add(j, t);
-        continue;
-      }
-      if (c.lattice) {
-        const auto dr = R3::mxvecproduct(p.r, *c.lattice);
-        t = {R3::dot(grad.dist, dr), R3::dot(grad.width, dr)};
-      }
-      for (auto [width, rate] : c.widths) t.dw += rate * (w.*width);
-      if (!bySite.empty()) {
-        addSiteTangents(t, bySite[first], a, p, w, grad);
-        if (second >= 0) addSiteTangents(t, bySite[second], a, p, w, grad);
-      }
-      add(j, t);
+  const auto grad = pairGradients(a.g, p, w, columns.moving, columns.tensors);
+  const auto factors = [&] {
+    if constexpr (debye)
+      return DebyeOccupancies{a.typeofsite, a.occupancy};
+    else
+      return a.sfsite;
+  }();
+  auto addSite = [&](Tangent& t, Terms terms) {
+    addSiteTangents(t, a.g, p, grad, factors, terms.data(), 0, terms.size());
+  };
+  for (const auto& [j, terms] : columns.common) {
+    const auto& c = columns.items[j].input;
+    Tangent t{};
+    if (c.lattice) t = latticeTangent(p, grad, c.lattice->data().data());
+    t.dw = widthTangent(w, c.widths.data(), c.widths.size(), t.dw);
+    if (!terms.empty()) {
+      addSite(t, terms[p.site0]);
+      if (p.site1 != p.site0) addSite(t, terms[p.site1]);
     }
-    if (columns.bySite.empty()) return;
-  }
-  // The two lists are in column order. For a local group they coincide.
-  const auto& left = columns.bySite[first];
-  if (second < 0) {
-    for (const auto& [j, terms] : left) {
-      Tangents t{};
-      addSiteTangents(t, terms, a, p, w, grad);
-      add(j, t);
-    }
-    return;
-  }
-  const auto& right = columns.bySite[second];
-  size_t l = 0, r = 0;
-  while (l < left.size() || r < right.size()) {
-    size_t j = l < left.size() ? left[l].column : right[r].column;
-    if (r < right.size()) j = std::min(j, right[r].column);
-    Tangents t{};
-    if (l < left.size() && left[l].column == j)
-      addSiteTangents(t, left[l++].terms, a, p, w, grad);
-    if (r < right.size() && right[r].column == j)
-      addSiteTangents(t, right[r++].terms, a, p, w, grad);
     add(j, t);
   }
+  if (!columns.bySite.empty()) {
+    // Merge the two lists in column order. A self image contributes at
+    // both ends in a single call to addSiteTangents.
+    const auto left = bySite[p.site0];
+    const auto right = p.site0 == p.site1 ? SiteColumns{} : bySite[p.site1];
+    size_t l = 0, r = 0;
+    while (l < left.size() || r < right.size()) {
+      const size_t end = columns.items.size();
+      const size_t jl = l < left.size() ? left[l].column : end;
+      const size_t jr = r < right.size() ? right[r].column : end;
+      Tangent t{};
+      if (jl <= jr) addSite(t, left[l++].terms);
+      if (jr <= jl) addSite(t, right[r++].terms);
+      add(std::min(jl, jr), t);
+    }
+  }
+  if constexpr (!Merge) table.render({p.dist, w.width, tag, weight}, addPeak);
 }
+
+// The full list or one end of a site's pairs, in work-list coordinates.
+struct Segment {
+  long long first, last;
+  int site;
+  bool second;
+
+  void visit(const PairGeometryArgs& g, const PDFDerivativeIndex& index,
+             DerivativeShare share, std::span<const SiteColumns> bySite,
+             const auto& sum) const {
+    const auto lo = std::max(share.first, first) - first;
+    const auto hi = std::min(share.last, last) - first;
+    if (lo >= hi) return;
+    // The full cluster traverses the triangle in row order. A site
+    // traverses just its row and the column below it.
+    const bool triangle = !g.translations && site < 0;
+    auto cluster = triangle ? ClusterPair::at(lo) : ClusterPair{};
+    for (auto i = lo; i < hi; ++i) {
+      long long k = i;
+      if (site >= 0) {
+        if (g.translations)
+          k = second ? index.reverse[index.second[site] + i]
+                     : index.first[site] + i;
+        else
+          cluster = second ? ClusterPair{site + 1 + int(i), site}
+                           : ClusterPair{site, int(i)};
+        // Internal pairs already contribute from their first end.
+        if (second) {
+          const int anchor = g.translations ? g.pairsite0[k] : cluster.site0;
+          if (!bySite[anchor].empty()) continue;
+        }
+      }
+      sum(k, cluster);
+      if (triangle) cluster.next();
+    }
+  }
+};
+
+struct Group {
+  const Columns& columns;
+  std::vector<Segment> segments;
+};
+
+struct PartialRows {
+  const Columns* group = nullptr;
+  std::vector<std::vector<double>> rows;
+};
 
 template <class Args, class AddPeak>
 void sumDerivatives(const Args& a, int npts,
-                    std::span<PDFDerivativeColumn> columns, PairSumState& state,
-                    const AddPeak& addPeak, bool vectorGaussian = false) {
-  auto& index = state.derivatives;
-  long long count = pairCount(a.g);
+                    std::span<const PDFDerivativeColumn> columns,
+                    std::span<PDFDerivativeOutput> outputs, PairSumState& state,
+                    bool merge, double peaks, const AddPeak& addPeak) {
+  const auto& g = a.g;
+  const auto count = pairCount(g);
   if (!count || !npts || columns.empty()) return;
-  int workers = workerCount(count);
-  // Slice site sets that touch a substantial fraction of a worker's
-  // share of the pairs. In a serial pass, visit a lone sparse column
-  // by site and share the geometry for a request of several columns.
-  // Allow different workers to update both ends of a row without
-  // sharing a cache line with another row.
-  const size_t rowSize = size_t(npts) + 64 / sizeof(double);
-  const size_t partialLimit = (32u << 20) / rowSize;
-  const int sites = a.g.cntsites;
-  const bool fits =
-    workers == 1 || columns.size() <= partialLimit / (workers - 1);
-  int maxSites = sites;
-  if (workers == 1)
-    maxSites = columns.size() == 1 ? sites / 2 : 0;
-  else if (fits)
-    maxSites = sites / workers / 4;
-  ColumnGroups columnsBySite(columns, maxSites, sites);
-  std::vector<const ColumnGroups::SiteGroups::value_type*> local;
-  for (const auto& group : columnsBySite.local) local.push_back(&group);
-  if (a.g.translations && !local.empty()) index.update(a.g);
-  // An isolated site has no neighboring tasks to keep other workers
-  // busy. Slice its two indexed ranges without scanning unrelated pairs.
-  int solo = -1;
-  if (a.g.translations && workers > 1 && columnsBySite.global.items.empty() &&
-      local.size() == 1 && local.front()->first.size() == 1) {
-    const int site = local.front()->first.front();
-    const auto size = (index.first[site + 1] - index.first[site]) +
-                      (index.second[site + 1] - index.second[site]);
-    const auto perWorker =
-      std::max<size_t>(512, 2048 / local.front()->second.items.size());
-    if (size >= 2 * perWorker) {
-      solo = site;
-      count = size;
-      workers = int(std::min<size_t>(workers, size / perWorker));
-    }
-  }
-  const auto& global = solo >= 0 ? local.front()->second : columnsBySite.global;
-  if (solo >= 0) local.clear();
-  // Worker zero writes to the result. Limit the other rows to 256 MiB,
-  // even when all columns have lattice or width terms.
-  if (!global.items.empty())
-    workers = std::min(workers, 1 + int(partialLimit / global.items.size()));
-  else
-    workers = std::min(workers, int(local.size()));
-  // With one SIMD Gaussian row, launching more than 16 workers only
-  // pays off for longer slices. Keep the usual limit for costly windows.
-  if (vectorGaussian && workers > 16 && columns.size() == 1 &&
-      !global.common.empty())
-    workers = std::min(workers, std::max(16, workerCount(count / 3)));
-  if (solo < 0 && workers > 1 && local.empty() && global.common.empty()) {
-    // Estimate the active fraction from the number of site columns.
-    // Each site occurs at either end. Allow for skew and give the
-    // more expensive Debye windows twice the parallelism.
-    long long terms = 0;
-    for (const auto& site : global.bySite) terms += site.size();
-    constexpr int factor = std::is_same_v<Args, DebyePairSumArgs> ? 8 : 4;
-    const auto busy = std::min<long long>(sites, factor * terms);
-    workers = int((workers * busy + sites - 1) / sites);
-  }
-  const size_t ncols = global.items.size();
-  state.derivativeBuffer.prepare(ncols ? workers : 0, npts);
-  auto& partial = state.derivativeBuffer.workers;
-  std::atomic<size_t> next{0};
-  runWorkers(workers, [&](int worker) {
-    // Reserve a fraction of one slice to avoid growing the hash table
-    // repeatedly for common shells. Distinct peaks use only the sample.
-    PeakTable table(std::min<long long>(4096, count / workers / 8 + 1));
-    // One worker owns a site set. Internal pairs are visited from their
-    // first end only. An image of the same site is already counted twice.
-    std::vector<int> member;
-    for (;;) {
-      const auto i = next.fetch_add(1, std::memory_order_relaxed);
-      if (i >= local.size()) break;
-      const auto& [sites, list] = *local[i];
-      table.start(list.items.size());
-      auto output = [&](size_t j) { return list.items[j]->row; };
-      long long batch = 0;
-      if (sites.size() > 1) {
-        if (member.empty()) member.resize(a.g.cntsites, -1);
-        for (size_t j = 0; j < sites.size(); ++j) member[sites[j]] = j;
-      }
-      for (size_t j = 0; j < sites.size(); ++j) {
-        const int site = sites[j];
-        visitSite(a.g, index, site, [&](long long k, ClusterPair cluster) {
-          int other = -1;
-          if (sites.size() > 1) {
-            const auto [s0, s1] = pairSites(a.g, k, cluster);
-            if (s0 != site && member[s0] >= 0) return;
-            if (s0 == site && s1 != site) other = member[s1];
-          }
-          groupTangents<false>(a, list, k, cluster, table, output, j, other);
-          table.finishPair(output, addPeak);
-          if (++batch % GROUP_BATCH == 0) table.flush(output, addPeak);
-        });
-      }
-      if (sites.size() > 1)
-        for (int site : sites) member[site] = -1;
-      table.flush(output, addPeak);
-    }
-
-    if (global.items.empty()) return;
-    table.start(global.items.size());
-    auto& sums = partial[worker];
-    // Worker zero adds to the result. Other workers initialize only
-    // the rows they touch and keep the pointers for subsequent peaks.
-    std::vector<double*> outputs(ncols);
-    if (worker) {
-      sums.resize(ncols);
-      for (auto& row : sums) row.clear();
-    } else {
-      for (size_t j = 0; j < ncols; ++j) outputs[j] = global.items[j]->row;
-    }
-    auto output = [&](size_t j) {
-      if (!outputs[j]) {
-        sums[j].resize(rowSize);
-        outputs[j] = sums[j].data();
-      }
-      return outputs[j];
+  const auto limit = localSiteLimit(g.cntsites, columns.size(), merge);
+  ColumnGroups groups(columns, outputs, limit, g.cntsites);
+  auto& index = state.derivatives;
+  std::vector<Group> list;
+  long long items = 0;
+  size_t widest = 0;
+  double work = 0;
+  // Each site contributes its first range followed by its reverse range.
+  // Both ranges count toward the share even when a pair is internal.
+  auto append = [&](const Columns& group) {
+    const auto start = items;
+    Group entry{group, {}};
+    auto segment = [&](long long n, int site, bool second) {
+      if (n) entry.segments.push_back({items, items + n, site, second});
+      items += n;
     };
-    // Each worker owns one contiguous slice of the list.
-    const auto stride = count / workers, rest = count % workers;
-    const auto first = worker * stride + std::min<long long>(worker, rest);
-    const auto last = first + stride + (worker < rest);
-    for (auto begin = first; begin < last; begin += GROUP_BATCH) {
-      const auto end = std::min(begin + GROUP_BATCH, last);
-      if (solo >= 0) {
-        const auto nfirst = index.first[solo + 1] - index.first[solo];
-        for (size_t k = begin; k < size_t(end); ++k) {
-          const auto at = k < nfirst
-                            ? index.first[solo] + k
-                            : index.reverse[index.second[solo] + k - nfirst];
-          groupTangents<false>(a, global, at, {}, table, output, 0);
-          table.finishPair(output, addPeak);
-        }
-      } else {
-        auto cluster =
-          a.g.translations ? ClusterPair{} : ClusterPair::at(begin);
-        for (auto k = begin; k < end; ++k) {
-          groupTangents<true>(a, global, k, cluster, table, output);
-          if (!a.g.translations) cluster.next();
-          table.finishPair(output, addPeak);
+    if (!group.common.empty() || group.bySite.size() == size_t(g.cntsites)) {
+      segment(count, -1, false);
+    } else {
+      if (g.translations) index.update(g);
+      for (const auto& [site, terms] : group.bySite) {
+        if (g.translations) {
+          segment(index.first[site + 1] - index.first[site], site, false);
+          segment(index.second[site + 1] - index.second[site], site, true);
+        } else {
+          segment(site, site, false);
+          segment(g.cntsites - site - 1, site, true);
         }
       }
-      table.flush(output, addPeak);
     }
-  });
-  // The workers that transform the rows can reduce them first. Repeated
-  // columns start with a copy of slice zero and read the same partials.
-  auto slices = [&](const PDFDerivativeColumn* c) -> auto& {
-    return columns[c - columns.data()].partials;
+    if (items == start) return;
+    list.push_back(std::move(entry));
+    widest = std::max(widest, group.items.size());
+    work += pairWork(items - start, group.items.size(), merge, peaks);
   };
-  for (size_t j = 0; j < global.items.size(); ++j) {
-    auto& dest = slices(global.items[j]);
-    dest.reserve(workers - 1);
-    for (int w = 1; w < workers; ++w) {
-      const auto& row = partial[w][j];
-      if (!row.empty()) dest.push_back(row.data());
+  if (!groups.global.items.empty()) append(groups.global);
+  for (const auto& [sites, group] : groups.local) append(group);
+  if (!items) return;
+
+  const int workers = derivativeWorkers(
+    work, std::thread::hardware_concurrency(),
+    std::min<size_t>(items, partialWorkerLimit(npts, widest)));
+  std::vector<PartialRows> partials(workers);
+  // Specialize the pair loop so each worker uses just one peak mode.
+  auto run = [&]<bool Merge>(std::bool_constant<Merge>, int worker) {
+    const auto share = derivativeShare(items, workers, worker);
+    auto& partial = partials[worker];
+    PeakTable table;
+    std::vector<SiteColumns> bySite(g.cntsites);
+    std::vector<double*> rows;
+    for (const auto& [group, segments] : list) {
+      const auto first = segments.front().first;
+      if (first >= share.last) break;
+      if (segments.back().last <= share.first) continue;
+      const auto width = group.items.size();
+      rows.assign(width, nullptr);
+      if (share.owns(first)) {
+        for (size_t j = 0; j < width; ++j) rows[j] = group.items[j].output.row;
+      } else {
+        partial.group = &group;
+        partial.rows.resize(width);
+      }
+      auto output = [&](size_t j) {
+        if (!rows[j]) {
+          partial.rows[j].resize(npts);
+          rows[j] = partial.rows[j].data();
+        }
+        return rows[j];
+      };
+      // Index just this group's site lists for constant-time endpoint lookups.
+      for (const auto& [site, terms] : group.bySite) bySite[site] = terms;
+      long long batch = 0;
+      auto sum = [&](long long k, ClusterPair cluster) {
+        groupTangents<Merge>(a, group, bySite, k, cluster, table, output,
+                             addPeak);
+        if constexpr (Merge) {
+          if (++batch == GROUP_BATCH || table.blocks.size() >= GROUP_BATCH) {
+            table.flush(width, output, addPeak);
+            batch = 0;
+          }
+        }
+      };
+      for (const auto& segment : segments)
+        segment.visit(g, index, share, bySite, sum);
+      if constexpr (Merge) table.flush(width, output, addPeak);
+      for (const auto& [site, terms] : group.bySite) bySite[site] = {};
     }
-  }
-  for (auto [to, from] : columnsBySite.repeats) slices(to) = slices(from);
-  columnsBySite.copyRepeats(npts);
+  };
+  if (merge)
+    runWorkers(workers, [&](int i) { run(std::true_type{}, i); });
+  else
+    runWorkers(workers, [&](int i) { run(std::false_type{}, i); });
+  // Publish partials only after all workers succeed, in summation order.
+  for (auto& [group, rows] : partials)
+    for (size_t j = 0; j < rows.size(); ++j)
+      if (!rows[j].empty())
+        group->items[j].output.partials.push_back(std::move(rows[j]));
+  groups.copyRepeats(npts);
 }
 
 }  // namespace
 
-void pdfDerivativeSum(PDFPairSumArgs& a, std::span<PDFDerivativeColumn> columns,
-                      PairSumState& state) {
+void pdfDerivativeSum(PDFPairSumArgs& a,
+                      std::span<const PDFDerivativeColumn> columns,
+                      std::span<PDFDerivativeOutput> outputs,
+                      PairSumState& state, bool merge, double peaks) {
   const auto& kernel = pairSumKernel(a.mask != nullptr);
   if (kernel.pdfDerivativeSum) {
     a.workspace = state.workspaceFor(kernel);
-    const int maxSites = std::clamp(a.g.cntsites / 256, 2, 8);
+    const int maxSites = std::clamp(a.g.cntsites / DEVICE_PDF_SITE_DIVISOR,
+                                    DEVICE_MIN_SITES, DEVICE_PDF_MAX_SITES);
     sumDeviceDerivatives(
-      a.g, a.npts, maxSites, columns, state.derivatives,
+      a.g, a.npts, maxSites, columns, outputs, state.derivatives,
       [&](const DerivativeBatch& batch) { kernel.pdfDerivativeSum(a, batch); });
     return;
   }
@@ -844,13 +618,13 @@ void pdfDerivativeSum(PDFPairSumArgs& a, std::span<PDFDerivativeColumn> columns,
   auto peak = [&](const Peak& g, std::span<DerivativeRow> rows) {
     addGaussianPeak(a, window, g, rows);
   };
-  sumDerivatives(a, a.npts, columns, state, peak,
-                 window != scalarCalculationKernel().gaussianPolyWindow);
+  sumDerivatives(a, a.npts, columns, outputs, state, merge, peaks, peak);
 }
 
 void debyeDerivativeSum(DebyePairSumArgs& a,
-                        std::span<PDFDerivativeColumn> columns,
-                        PairSumState& state) {
+                        std::span<const PDFDerivativeColumn> columns,
+                        std::span<PDFDerivativeOutput> outputs,
+                        PairSumState& state, bool merge, double peaks) {
   const auto& kernel = pairSumKernel(a.mask != nullptr);
   if (kernel.debyeDerivativeSum) {
     a.workspace = state.workspaceFor(kernel);
@@ -859,10 +633,11 @@ void debyeDerivativeSum(DebyePairSumArgs& a,
     // One thread walks the group's pairs for each Q point. Limit both
     // the fraction of sites in a group and its estimated pair count.
     const auto pairsPerSite = std::max(1LL, 2 * pairCount(a.g) / sites);
-    const int maxSites =
-      std::max(2, std::min(sites / 64, int(131072 / pairsPerSite)));
-    sumDeviceDerivatives(a.g, a.nq, maxSites, columns, state.derivatives,
-                         [&](const DerivativeBatch& batch) {
+    const int maxSites = std::max(
+      DEVICE_MIN_SITES, std::min(sites / DEVICE_DEBYE_SITE_DIVISOR,
+                                 int(DEVICE_DEBYE_PAIR_LIMIT / pairsPerSite)));
+    sumDeviceDerivatives(a.g, a.nq, maxSites, columns, outputs,
+                         state.derivatives, [&](const DerivativeBatch& batch) {
                            kernel.debyeDerivativeSum(a, batch);
                          });
     return;
@@ -887,7 +662,7 @@ void debyeDerivativeSum(DebyePairSumArgs& a,
     }
     if (n) debye({sum, rows.data(), n});
   };
-  sumDerivatives(a, a.nq, columns, state, peak);
+  sumDerivatives(a, a.nq, columns, outputs, state, merge, peaks, peak);
 }
 
 }  // namespace kernels

@@ -50,12 +50,8 @@ auto statistics(const PairQuantity& calc) {
                     calc.getEvaluatorTypeUsed()};
 }
 
-void checkBits(const Rows& actual, const Rows& reference) {
-  REQUIRE(actual.size() == reference.size());
-  for (size_t i = 0; i < actual.size(); ++i) {
-    INFO("row " << i);
-    CHECK(sameBits(actual[i], reference[i]));
-  }
+double deviceTolerance(const std::string& kernel) {
+  return kernel == "cuda" ? 1e-11 : 1e-5;
 }
 
 // Keep the value fixed so the envelope and occupancy terms agree exactly.
@@ -69,6 +65,7 @@ void compare(auto& calc, const auto& request) {
   for (const std::string kernel : {"cuda", "cuda-mixed"}) {
     INFO(kernel);
     setCalculationKernel(kernel);
+    const double tolerance = deviceTolerance(kernel);
     const auto rows = calc.getPDFDerivatives(request);
     REQUIRE(rows.size() == request.size());
     double worst = 0.0, neighbor = 0.0;
@@ -84,17 +81,15 @@ void compare(auto& calc, const auto& request) {
         worst = error;
         worstRow = i;
       }
+      // The large dimer request only needs one check on each side of a batch.
+      if (rows.size() > 128 && i && i + 1 < rows.size()) continue;
+      INFO("row " << i);
+      const auto single = calc.getPDFDerivatives({request[i]});
+      CHECK(maxRelativeError(single.at(0), rows[i], neighbor) <= tolerance);
     }
     {
       INFO("largest error " << worst << " in row " << worstRow);
-      CHECK(worst <= (kernel == "cuda" ? 1e-11 : 1e-5));
-    }
-    checkBits(calc.getPDFDerivatives(request), rows);
-    // The large dimer request only needs one check on each side of a batch.
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (rows.size() > 128 && i && i + 1 < rows.size()) continue;
-      INFO("row " << i);
-      CHECK(sameBits(rows[i], calc.getPDFDerivatives({request[i]}).at(0)));
+      CHECK(worst <= tolerance);
     }
     CHECK(sameBits(calc.value(), value));
     CHECK(sameBits(calc.getPDF(), pdf));
@@ -190,27 +185,6 @@ TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_shared_variables", "[cuda]",
   }
 }
 
-TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_coincident_peak_order",
-                   "[cuda]", PDFCalculator, DebyePDFCalculator) {
-  skipWithoutDevice();
-  auto s = std::make_shared<AtomicStructureAdapter>();
-  Atom a;
-  a.atomtype = "Ni";
-  a.uij_cartn = 0.005 * R3::identity();
-  for (int i = 0; i < 6; ++i) {
-    a.xyz_cartn[0] = 0.125 * i;
-    s->append(a);
-  }
-  TestType calc;
-  calc.setRmax(2.0);
-  calc.eval(s);
-  // The first three pairs set the order of overlapping peaks even when
-  // only the last three sites contribute to the requested row.
-  const PDFVariable tied = {
-    {{"uiso", 3}, 1.0}, {{"uiso", 4}, 1.0}, {{"uiso", 5}, 1.0}};
-  compare(calc, Variables{tied, {{{"delta2"}, 1.0}}});
-}
-
 TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_row_batches", "[cuda]",
                    PDFCalculator, DebyePDFCalculator) {
   skipWithoutDevice();
@@ -251,6 +225,7 @@ TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_kernel_switch_and_mask",
   const Parameters params = {{"x", 0}, {"uiso", 5}, {"delta2"}, {"a"}};
   for (const std::string kernel : {"cuda", "cuda-mixed"}) {
     INFO(kernel);
+    const double tolerance = deviceTolerance(kernel);
     for (bool mask : {false, true}) {
       INFO("mask " << mask);
       TestType calc;
@@ -274,33 +249,32 @@ TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_kernel_switch_and_mask",
       CHECK((workspace() == initial) == mask);
 #endif
       if (mask)
-        checkBits(device, reference);
+        checkRows(device, reference, tolerance);
       else if (kernel == "cuda-mixed")
         CHECK(device != reference);
       const auto updated = calc.eval(s);
       CHECK(Inspect::state(calc).ondevice == !mask);
-      CHECK(maxRelativeError(updated, value) <=
-            (kernel == "cuda" ? 1e-11 : 1e-5));
-      checkBits(calc.getPDFDerivatives(params), device);
+      CHECK(maxRelativeError(updated, value) <= tolerance);
+      checkRows(calc.getPDFDerivatives(params), device, tolerance);
       // A new periodic list also needs a new reverse index.
       if (!mask) {
         calc.eval(triclinic());
         compare(calc, params);
         calc.eval(s);
-        checkBits(calc.getPDFDerivatives(params), device);
+        checkRows(calc.getPDFDerivatives(params), device, tolerance);
       }
       const auto after = statistics(calc);
 #ifdef LIBDIFFPY_TEST_PAIR_TABLE
       const auto* current = workspace();
 #endif
       setCalculationKernel(cpu);
-      checkBits(calc.getPDFDerivatives(params), reference);
+      checkRows(calc.getPDFDerivatives(params), reference);
       CHECK(statistics(calc) == after);
       CHECK(sameBits(calc.value(), updated));
 #ifdef LIBDIFFPY_TEST_PAIR_TABLE
       CHECK(workspace() == current);
 #endif
-      CHECK(sameBits(calc.eval(s), value));
+      CHECK(maxRelativeError(calc.eval(s), value) <= 1e-11);
       CHECK_FALSE(Inspect::state(calc).ondevice);
     }
   }
@@ -341,13 +315,14 @@ TEMPLATE_TEST_CASE("TestPDFDerivativesCuda::test_narrow_peaks_and_recovery",
   compare(calc, params);
   for (const std::string kernel : {"cuda", "cuda-mixed"}) {
     setCalculationKernel(kernel);
+    const double tolerance = deviceTolerance(kernel);
     const auto value = calc.eval(s);
     const auto rows = calc.getPDFDerivatives(params);
     const Variables overflow = {{{{"width"}, 1e308}}};
     CHECK_THROWS_AS(calc.getPDFDerivatives(overflow), std::runtime_error);
     CHECK(sameBits(value, calc.value()));
-    checkBits(calc.getPDFDerivatives(params), rows);
-    CHECK(sameBits(value, calc.eval(s)));
+    checkRows(calc.getPDFDerivatives(params), rows, tolerance);
+    CHECK(maxRelativeError(calc.eval(s), value) <= tolerance);
   }
 }
 

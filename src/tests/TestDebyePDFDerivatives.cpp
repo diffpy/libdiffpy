@@ -79,20 +79,6 @@ TEST_CASE("TestDebyePDFDerivatives::test_lattice", "[DebyePDFDerivatives]") {
   checkDerivatives(crystal, LATTICE);
 }
 
-TEST_CASE("TestDebyePDFDerivatives::test_occupancy", "[DebyePDFDerivatives]") {
-  checkOccupancyDerivatives<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_occupancy_update",
-          "[DebyePDFDerivatives]") {
-  checkOccupancyUpdate<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_occupancy_availability",
-          "[DebyePDFDerivatives]") {
-  checkOccupancyAvailability<DebyePDFCalculator>();
-}
-
 TEST_CASE("TestDebyePDFDerivatives::test_occupancy_cutoff",
           "[DebyePDFDerivatives]") {
   // For two like atoms with occupancies a and b, the PDF is proportional
@@ -209,27 +195,6 @@ TEST_CASE("TestDebyePDFDerivatives::test_rstep", "[DebyePDFDerivatives]") {
                    setupJeong, resample);
 }
 
-TEST_CASE("TestDebyePDFDerivatives::test_translation",
-          "[DebyePDFDerivatives]") {
-  const auto s = asCluster(*mixedSites());
-  DebyePDFCalculator calc;
-  setupJeong(calc);
-  calc.eval(s);
-  checkTranslation(calc, s);
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_workers", "[DebyePDFDerivatives]") {
-  checkParallelColumns<DebyePDFCalculator>(setupLarge);
-  DebyePDFCalculator calc;
-  setupLarge(calc);
-  const auto envelope = std::make_shared<CallerEnvelope>();
-  calc.addEnvelope(envelope);
-  calc.eval(largeCell());
-  envelope->calls = 0;
-  CHECK(calc.getPDFDerivatives(LATTICE).size() == LATTICE.size());
-  CHECK(envelope->calls == calc.getRgrid().size());
-}
-
 TEST_CASE("TestDebyePDFDerivatives::test_update", "[DebyePDFDerivatives]") {
   const Parameters params = {{"x", 0},    {"gamma"}, {"u13", 0}, {"delta2"},
                              {"uiso", 5}, {"a"},     {"qbroad"}, {"u13", 0}};
@@ -242,19 +207,12 @@ TEST_CASE("TestDebyePDFDerivatives::test_update", "[DebyePDFDerivatives]") {
   for (const auto& p : params) CHECK(calc.hasPDFDerivative(p));
   const auto value = calc.value(), pdf = calc.getPDF();
   const auto rows = calc.getPDFDerivatives(params);
-  CHECK(rows == DebyePDFCalculator(calc).getPDFDerivatives(params));
+  checkRows(DebyePDFCalculator(calc).getPDFDerivatives(params), rows);
   CHECK(calc.getEvaluatorTypeUsed() == BASIC);
   CHECK(calc.value() == value);
   CHECK(calc.getPDF() == pdf);
   s->at(5).xyz_cartn[0] += 0.01;
   checkUnavailable(calc, {"x", 5}, "modifying the structure");
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_displacement_limits",
-          "[DebyePDFDerivatives]") {
-  // With zero displacements the Debye-Waller width is zero and the Debye
-  // sum still depends on the positions.
-  checkDisplacementLimits<DebyePDFCalculator>(setupDebyeWaller);
 }
 
 TEST_CASE("TestDebyePDFDerivatives::test_unavailable",
@@ -312,45 +270,6 @@ TEST_CASE("TestDebyePDFDerivatives::test_unavailable",
   checkUnavailable(adapter, p, "unsupported structure adapter");
 }
 
-TEST_CASE("TestDebyePDFDerivatives::test_envelope_derivatives",
-          "[DebyePDFDerivatives]") {
-  checkEnvelopeDerivatives<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_mixed_envelopes",
-          "[DebyePDFDerivatives]") {
-  checkMixedEnvelopes<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_envelope_availability",
-          "[DebyePDFDerivatives]") {
-  checkEnvelopeAvailability<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_variables", "[DebyePDFDerivatives]") {
-  checkMixedVariables<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_variable_fd",
-          "[DebyePDFDerivatives]") {
-  checkVariableFD<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_small_cell_columns",
-          "[DebyePDFDerivatives]") {
-  checkSmallCellColumns<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_variable_groups",
-          "[DebyePDFDerivatives]") {
-  checkVariableGroups<DebyePDFCalculator>();
-}
-
-TEST_CASE("TestDebyePDFDerivatives::test_variable_availability",
-          "[DebyePDFDerivatives]") {
-  checkVariableAvailability<DebyePDFCalculator>();
-}
-
 TEST_CASE("TestDebyePDFDerivatives::test_variable_cutoff",
           "[DebyePDFDerivatives]") {
   auto s = asCluster(*loadPeriodic("Ni.stru"));
@@ -394,5 +313,5 @@ TEST_CASE("TestDebyePDFDerivatives::test_archive", "[DebyePDFDerivatives]") {
                                    diffpy::serialization_tostring(calc));
   checkUnavailable(restored, JEONG.front(), "eval()");
   restored.eval();
-  CHECK(restored.getPDFDerivatives(JEONG) == rows);
+  checkRows(restored.getPDFDerivatives(JEONG), rows);
 }

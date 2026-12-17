@@ -673,6 +673,45 @@ TEST_CASE("TestCalculationKernel::test_window_lengths", "[CalculationKernel]") {
   });
 }
 
+TEST_CASE("TestCalculationKernel::test_long_distance_debye_sine_rows",
+          "[CalculationKernel]") {
+  using namespace diffpy::srreal::kernels;
+  constexpr double dq = std::numbers::pi / 112;
+  constexpr int nq = int(32 / dq) + 1;
+  const QuantityType sf(nq, 1.0);
+  testAllKernels([&] {
+    // A step of 2, 4 or 8 lanes is close to a multiple of pi.
+    for (double dist : {56.0056, 84.0, 98.02}) {
+      const DebyeSumArgs args{nullptr, 1,   nq,  dq,        dist,
+                              0.02,    1.0, 0.0, sf.data(), sf.data()};
+      for (int nrows : {1, 2}) {
+        CAPTURE(dist, nrows);
+        QuantityType first(nq), second(nq);
+        const DerivativeRow rows[] = {{first.data(), 0.4, 0.0, 0.17},
+                                      {second.data(), -0.3, 0.0, -0.04}};
+        activeCalculationKernel().debyeDerivative({args, rows, nrows});
+        // Scale by the amplitude so the bound also holds at sine zeros.
+        long double worst = 0;
+        for (int k = 1; k < nq; ++k) {
+          const long double q = k * static_cast<long double>(dq);
+          const long double dwq = args.dwsigma * q;
+          const auto t = std::exp(-0.5L * dwq * dwq) / dist;
+          const auto sine = std::sin(q * dist);
+          for (int j = 0; j < nrows; ++j) {
+            const auto& row = rows[j];
+            const auto amp = t * (row.c0 + row.c2 * q * q);
+            const auto error =
+              std::abs(row.out[k] - amp * sine) / std::abs(amp);
+            if (!std::isfinite(error)) FAIL("Nonfinite error at Q index " << k);
+            worst = std::max(worst, error);
+          }
+        }
+        CHECK(worst <= KERNEL_TOLERANCE);
+      }
+    }
+  });
+}
+
 TEST_CASE("TestCalculationKernel::test_bond_candidates",
           "[CalculationKernel]") {
   const double nan = std::numeric_limits<double>::quiet_NaN();

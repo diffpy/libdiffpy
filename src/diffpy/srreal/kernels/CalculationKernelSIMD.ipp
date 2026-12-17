@@ -15,7 +15,6 @@
  * being called per point:
  *   g = exp(-b x^2): g(x + h) = g(x) rho(x), rho(x + h) = rho(x) exp(-2 b h^2)
  *   sin, cos of x+d: s' = s cos(d) + c sin(d),  c' = c cos(d) - s sin(d)
- *   fixed distances: sin(x + 2d) = 2 cos(d) sin(x + d) - sin(x)
  * The vector math functions reseed them every RESEED_STEPS vector steps
  * to limit the rounding error.  Windows too far from the peak for the
  * recurrence go to the scalar kernel.
@@ -146,7 +145,7 @@ struct SIMDKernel {
     }
   }
 
-  template <bool Polynomial, bool Single = false, class Args>
+  template <bool Polynomial, class Args>
   static void addGaussianWindow(const Args& args) {
     // Vector stores may alias anything, work on a copy of the arguments.
     const Args a = args;
@@ -177,12 +176,6 @@ struct SIMDKernel {
     const B vnorm(a.scale * a.peakheight);
     const B one(1.0);
     const B xstep(wh);
-    B c0, c1, c2;
-    if constexpr (Single) {
-      c0 = B(a.rows[0].c0);
-      c1 = B(a.rows[0].c1);
-      c2 = B(a.rows[0].c2);
-    }
     int first = a.ilo, last = a.ihi;
     if (a.cropped)
       cropGaussianWindow(first, last, a.rlosteps, a.rstep, a.dist, a.fwhm,
@@ -200,7 +193,7 @@ struct SIMDKernel {
       B rscaled = xsimd::fma(x, vinvdist, one);
       // Advance before the loop, the next seeds then do not wait for it.
       steps += B(double(ivec - i));
-      if constexpr (Polynomial && !Single) {
+      if constexpr (Polynomial) {
         // Reuse each row's coefficients across two adjacent vectors.
         constexpr int count = 2;
         for (; ivec - i >= count * W; i += count * W) {
@@ -225,10 +218,7 @@ struct SIMDKernel {
         }
       }
       for (; i < ivec; i += W) {
-        if constexpr (Single) {
-          const B poly = xsimd::fma(x, xsimd::fma(x, c2, c1), c0);
-          addProduct(a.rows[0].out + i, g * rscaled, poly);
-        } else if constexpr (Polynomial) {
+        if constexpr (Polynomial) {
           addPolynomials<false>(a, i, g * rscaled, x);
         } else {
           addProduct(a.out + i, g, rscaled);
@@ -239,10 +229,7 @@ struct SIMDKernel {
         if constexpr (Polynomial) x += xstep;
       }
       if (i < iend) {
-        if constexpr (Single) {
-          const B poly = xsimd::fma(x, xsimd::fma(x, c2, c1), c0);
-          addProductPartial(a.rows[0].out + i, g * rscaled, poly, iend - i);
-        } else if constexpr (Polynomial) {
+        if constexpr (Polynomial) {
           addPolynomials<true>(a, i, g * rscaled, x, iend - i);
         } else {
           addProductPartial(a.out + i, g, rscaled, iend - i);
@@ -253,15 +240,10 @@ struct SIMDKernel {
   }
 
   static constexpr GaussianWindow gaussianWindow = addGaussianWindow<false>;
-  static void gaussianPolyWindow(const GaussianPolyWindowArgs& a) {
-    if (a.nrows == 1)
-      addGaussianWindow<true, true>(a);
-    else
-      addGaussianWindow<true>(a);
-  }
+  static constexpr GaussianPolyWindow gaussianPolyWindow =
+    addGaussianWindow<true>;
 
-  template <bool Derivative, bool FixedDistance = false, bool Multi = false,
-            class Args>
+  template <bool Derivative, class Args>
   static void addDebyeSum(const Args& args) {
     // Vector stores may alias the arguments. Keep the window parameters local.
     const Args a = args;
@@ -275,7 +257,7 @@ struct SIMDKernel {
     // Rotation of (sin, cos) of q * dist over W steps.
     const double wangle = W * a.qstep * a.dist;
     const B cosw(cos(wangle));
-    const B sinw(FixedDistance ? 0.0 : sin(wangle));
+    const B sinw(sin(wangle));
     const B vqstep(a.qstep);
     const B vdist(a.dist);
     const B vdwsigma(a.dwsigma);
@@ -284,30 +266,13 @@ struct SIMDKernel {
     const B vcount(a.count);
     const B neghalf(-0.5);
     const B lanes = laneIndex();
-    B c0, c1, c2, qstep;
-    double* out = a.out;
-    if constexpr (Derivative) {
-      if constexpr (!Multi) {
-        const auto& row = a.rows[0];
-        c0 = B(row.c0);
-        c1 = B(row.c1);
-        c2 = B(row.c2);
-        out = row.out;
-      }
-      qstep = B(W * a.qstep);
-    }
+    const B qstep(W * a.qstep);
     // Unit occupancies need no scaling. For other occupancies keep the
     // multiplication order of the one-pair precision cutoff.
     const bool unit = Derivative && a.occ0 == 1.0 && a.occ1 == 1.0;
     auto amplitude = [&](B g, B f0, B f1) {
       if (unit) return g * f0 * f1;
       return g * (f0 * B(a.occ0)) * (f1 * B(a.occ1));
-    };
-    auto term = [](B q, B s, B c, B p0, B p1, B p2) {
-      if constexpr (FixedDistance)
-        return xsimd::fma(p2 * q, q, p0) * s;
-      else
-        return xsimd::fma(xsimd::fma(p2 * q, q, p0), s, p1 * q * c);
     };
     auto add = [&](int k, B t, B q, B s, B c, int n = W) {
       auto store = [&](double* dest, B v) {
@@ -316,15 +281,15 @@ struct SIMDKernel {
         else
           addProductPartial(dest + k, t, v, n);
       };
-      if constexpr (Multi) {
+      if constexpr (Derivative) {
         for (int j = 0; j < a.nrows; ++j) {
           const auto& row = a.rows[j];
-          store(row.out, term(q, s, c, B(row.c0), B(row.c1), B(row.c2)));
+          const B poly = xsimd::fma(B(row.c2) * q, q, B(row.c0));
+          store(row.out, xsimd::fma(poly, s, B(row.c1) * q * c));
         }
-      } else if constexpr (Derivative)
-        store(out, term(q, s, c, c0, c1, c2));
-      else
-        store(out, s);
+      } else {
+        store(a.out, s);
+      }
     };
     for (int kq = a.kqlo; kq < a.kqhi;) {
       const int kqend = blockEnd(kq, a.kqhi);
@@ -335,16 +300,7 @@ struct SIMDKernel {
       // g includes the sine scale.
       B g = vsinescale * xsimd::exp(neghalf * dwq * dwq);
       B ratio = xsimd::exp(negalpha * (twow * k + ww));
-      B s, c;
-      if constexpr (FixedDistance) {
-        // For fixed distances c holds the next sine instead of a cosine.
-        s = xsimd::sin(q * vdist);
-        c = xsimd::sin(q * vdist + B(wangle));
-      } else {
-        auto sc = xsimd::sincos(q * vdist);
-        s = sc.first;
-        c = sc.second;
-      }
+      auto [s, c] = xsimd::sincos(q * vdist);
       // Scale the seeds by the pair count so the cutoff uses the
       // damping and scattering factors of a single pair.
       s *= vcount;
@@ -362,15 +318,9 @@ struct SIMDKernel {
         if constexpr (Derivative) q += qstep;
         g *= ratio;
         ratio *= ratiostep;
-        if constexpr (FixedDistance) {
-          const B snext = xsimd::fms(c, cosw + cosw, s);
-          s = c;
-          c = snext;
-        } else {
-          const B snext = xsimd::fma(s, cosw, c * sinw);
-          c = xsimd::fms(c, cosw, s * sinw);
-          s = snext;
-        }
+        const B snext = xsimd::fma(s, cosw, c * sinw);
+        c = xsimd::fms(c, cosw, s * sinw);
+        s = snext;
       }
       if (kq < kqend) {
         const int n = kqend - kq;
@@ -386,17 +336,7 @@ struct SIMDKernel {
   }
 
   static constexpr DebyeSum debyeSum = addDebyeSum<false>;
-  static void debyeDerivative(const DebyeDerivativeArgs& a) {
-    if (a.nrows == 1) {
-      if (a.rows[0].c1 == 0.0)
-        addDebyeSum<true, true>(a);
-      else
-        addDebyeSum<true>(a);
-    } else if (a.fixedDistance())
-      addDebyeSum<true, true, true>(a);
-    else
-      addDebyeSum<true, false, true>(a);
-  }
+  static constexpr DebyeDerivative debyeDerivative = addDebyeSum<true>;
 
   static int bondCandidates(const BondCandidatesArgs& a) {
     const B vox(a.ox);
