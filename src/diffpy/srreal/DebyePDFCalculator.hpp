@@ -78,8 +78,9 @@ class DLL_EXPORT DebyePDFCalculator : public BaseDebyeSum,
   bool hasPDFDerivative(const PDFParameter&) const noexcept;
   /// Analytic derivatives of getPDF(), as PDFCalculator::getPDFDerivatives:
   /// the same parameters and conditions, without the one on the peak
-  /// profile. The derivatives hold fixed the Q grid and, for each pair,
-  /// the Q at which debyeprecision ends its sum.
+  /// profile. A class derived from DebyePDFCalculator gives the envelope
+  /// parameters only. The derivatives hold fixed the Q grid and, for each
+  /// pair, the Q at which debyeprecision ends its sum.
   std::vector<QuantityType> getPDFDerivatives(const std::vector<PDFParameter>&);
 
   /// Derivatives for shared variables, as in PDFCalculator::getPDFDerivatives.

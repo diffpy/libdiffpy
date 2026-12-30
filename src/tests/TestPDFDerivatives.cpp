@@ -842,6 +842,8 @@ TEST_CASE("TestPDFDerivatives::test_unavailable", "[PDFDerivatives]") {
   DerivedCalculator derived;
   derived.eval(stru);
   checkUnavailable(derived, p, "derived PDFCalculator");
+  // The envelope parameters do not depend on the pair sum.
+  CHECK(derived.hasPDFDerivative({"scale"}));
   PDFCalculator width;
   width.setPeakWidthModel(std::make_shared<DerivedWidth>());
   width.eval(stru);

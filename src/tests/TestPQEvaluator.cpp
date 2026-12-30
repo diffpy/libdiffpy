@@ -584,6 +584,52 @@ TEST_CASE_METHOD(TestPQEvaluatorFixture,
   }
 }
 
+TEST_CASE_METHOD(TestPQEvaluatorFixture,
+                 "TestPQEvaluator::test_value_changed_without_evaluation",
+                 "[PQEvaluator]") {
+  // setStructure resets the value, and a new partition or merged parts
+  // replace it.  The next evaluation cannot update the saved structure.
+  mpdfcb.eval(mstru10);
+  const QuantityType g10 = mpdfcb.getPDF();
+  mpdfcb.eval(mstru10d1);
+  const QuantityType g10d1 = mpdfcb.getPDF();
+  REQUIRE(!allclose(g10, g10d1));
+  for (PQEvaluatorType tp : {OPTIMIZED, PQEvaluatorType::CHECK}) {
+    INFO("evaluator " << tp);
+    PDFCalculator pdfc;
+    pdfc.setEvaluatorType(tp);
+    pdfc.eval(mstru10);
+    pdfc.setStructure(mstru10);
+    pdfc.eval();
+    CHECK(BASIC == pdfc.getEvaluatorTypeUsed());
+    CHECK(allclose(g10, pdfc.getPDF()));
+    // one of two partitions, then the whole sum again
+    PDFCalculator part;
+    part.setEvaluatorType(BASIC);
+    part.setupParallelRun(1, 2);
+    part.eval(mstru10);
+    pdfc.setupParallelRun(1, 2);
+    pdfc.eval();
+    CHECK(BASIC == pdfc.getEvaluatorTypeUsed());
+    CHECK(allclose(part.value(), pdfc.value()));
+    pdfc.setupParallelRun(0, 1);
+    pdfc.eval();
+    CHECK(BASIC == pdfc.getEvaluatorTypeUsed());
+    CHECK(allclose(g10, pdfc.getPDF()));
+    // the merged parts of another structure
+    pdfc.setStructure(mstru10d1);
+    for (int cpuindex = 0; cpuindex < 2; ++cpuindex) {
+      part.setupParallelRun(cpuindex, 2);
+      part.eval(mstru10d1);
+      pdfc.mergeParallelData(part.getParallelData(), 2);
+    }
+    CHECK(allclose(g10d1, pdfc.getPDF()));
+    pdfc.eval();
+    CHECK(BASIC == pdfc.getEvaluatorTypeUsed());
+    CHECK(allclose(g10d1, pdfc.getPDF()));
+  }
+}
+
 }  // namespace srreal
 }  // namespace diffpy
 

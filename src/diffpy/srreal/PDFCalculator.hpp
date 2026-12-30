@@ -72,7 +72,9 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   ///   coordinates. The angles are in degrees.
   ///
   /// Parameters of a site, with its zero-based index:
-  /// - x, y and z, the Cartesian position.
+  /// - x, y and z, the Cartesian position. For a fractional coordinate
+  ///   request a PDFVariable of x, y and z whose rates are the Cartesian
+  ///   components of that lattice vector.
   /// - uiso, which changes U11, U22 and U33 together, and the elements
   ///   u11, u22, u33, u12, u13 and u23 of the Cartesian tensor. Use uiso
   ///   for an isotropic site. Unless the peak width is constant, these
@@ -85,7 +87,9 @@ class DLL_EXPORT PDFCalculator : public PairQuantity,
   /// cropped Gaussian peak profile and the Jeong, Debye-Waller or constant
   /// peak width model. In a crystal with symmetry operations the site
   /// parameters are uiso and occupancy, which apply to all symmetry copies
-  /// of the site, and lattice derivatives need isotropic sites.
+  /// of the site, and lattice derivatives need isotropic sites. A class
+  /// derived from PDFCalculator may add its pairs differently, so it gives
+  /// the envelope parameters only.
   ///
   /// Throws std::invalid_argument naming the parameter and the reason if a
   /// derivative is not available.
