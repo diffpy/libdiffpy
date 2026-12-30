@@ -85,6 +85,11 @@ eventticker::EventTicker& BaseDebyeSum::ticker() const {
 
 QuantityType BaseDebyeSum::getF() const {
   QuantityType rv = this->value();
+  this->scaleF(rv);
+  return rv;
+}
+
+void BaseDebyeSum::scaleF(QuantityType& rv) const {
   const double& totocc = mstructure_cache.totaloccupancy;
   const int npts = pdfutils_qmaxSteps(this);
   for (int kq = pdfutils_qminSteps(this); kq < npts; ++kq) {
@@ -93,7 +98,6 @@ QuantityType BaseDebyeSum::getF() const {
       (sfavg * totocc) == 0 ? 0.0 : 1.0 / (sfavg * sfavg * totocc);
     rv[kq] *= fscale;
   }
-  return rv;
 }
 
 // Q-range methods
@@ -180,11 +184,25 @@ bool BaseDebyeSum::addAllPairContributions() {
 bool BaseDebyeSum::addAllPairsOfDebyeSum() {
   // Other peak width models and structures need per-bond evaluation.
   kernels::DebyePairSumArgs args = {};
-  if (!kernels::assignPairWidth(args.w, *this->getPeakWidthModel()) ||
-      !kernels::PairTable::supports(*mstructure))
-    return false;
+  if (this->configureDebyePairSum(args)) return false;
   BaseBondGenerator range(mstructure);
   this->configureBondGenerator(range);
+  const auto& kernel =
+    this->preparePairSum(args, range.getRmin(), range.getRmax());
+  mallpairs.record(kernel.debyePairSum(args), kernel.onDevice);
+  // OPTIMIZED and CHECK already save a snapshot for fast updates.
+  if (this->getEvaluatorType() == BASIC &&
+      typeid(*this) == typeid(DebyePDFCalculator))
+    mallpairs.pairsum->evaluated = mstructure->clone();
+  return true;
+}
+
+const char* BaseDebyeSum::configureDebyePairSum(
+  kernels::DebyePairSumArgs& args) const {
+  if (!kernels::assignPairWidth(args.w, *this->getPeakWidthModel()))
+    return "unsupported peak width model";
+  if (!kernels::PairTable::supports(*mstructure))
+    return "unsupported structure adapter";
   const auto& cache = mstructure_cache;
   const int nq = cache.nq;
   args.typeofsite = cache.types.typeofsite.data();
@@ -198,10 +216,7 @@ bool BaseDebyeSum::addAllPairsOfDebyeSum() {
   args.kqhi = nq;
   args.qstep = this->getQstep();
   args.prec = this->getDebyePrecision();
-  const auto& kernel =
-    this->preparePairSum(args, range.getRmin(), range.getRmax());
-  mallpairs.record(kernel.debyePairSum(args), kernel.onDevice);
-  return true;
+  return nullptr;
 }
 
 void BaseDebyeSum::stashPartialValue() { mdbsumstash = this->value(); }

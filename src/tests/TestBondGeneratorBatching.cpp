@@ -442,6 +442,36 @@ TEST_CASE("TestBondGeneratorBatching::test_crystal_multiplicity",
   }
 }
 
+TEST_CASE("TestBondGeneratorBatching::test_crystal_isotropic_displacement",
+          "[BondGeneratorBatching]") {
+  // The symmetry copies of an isotropic site keep its displacement, also
+  // when the cell angles do not agree with the symmetry operations.
+  auto stru = std::make_shared<CrystalStructureAdapter>();
+  stru->setLatPar(4.1, 4.1, 6.3, 90.0, 90.0, 119.0);
+  const R3::Matrix sixfold(1, -1, 0, 1, 0, 0, 0, 0, 1);
+  R3::Matrix R = R3::identity();
+  for (int i = 0; i < 6; ++i) {
+    stru->addSymOp(R, R3::zerovector);
+    R = R3::prod(sixfold, R);
+  }
+  Atom a;
+  a.atomtype = "Ni";
+  a.xyz_cartn = stru->getLattice().cartesian(R3::Vector(0.11, 0.23, 0.31));
+  a.uij_cartn = 0.01 * R3::identity();
+  stru->append(a);
+  const auto& copies = stru->getEquivalentAtoms(0);
+  REQUIRE(6u == copies.size());
+  for (const Atom& copy : copies) CHECK(a.uij_cartn == copy.uij_cartn);
+  // The same tensor at a site marked anisotropic follows the operations.
+  a.anisotropy = true;
+  stru->append(a);
+  const auto& rotated = stru->getEquivalentAtoms(1);
+  REQUIRE(6u == rotated.size());
+  CHECK(std::ranges::any_of(rotated, [](const Atom& copy) {
+    return std::fabs(copy.uij_cartn(0, 0) - 0.01) > 1e-4;
+  }));
+}
+
 TEST_CASE("TestBondGeneratorBatching::test_empty_first_rewind",
           "[BondGeneratorBatching]") {
   // Empty selection at the first rewind.

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -74,43 +75,58 @@ QuantityType fftgtof(const QuantityType& g, double rstep, double rmin) {
     return f;
   }
 
-  // Per-thread FFT buffers and tables for each power-of-two length.
-  struct FFTCache {
-    vector<double> data, wr, wi;
+  // The phases and GSL wavetable depend only on the padded length.
+  // Publish each length once, even when several workers first use it.
+  struct Tables {
+    vector<double> wr, wi;
     unique_ptr<gsl_fft_complex_wavetable,
                decltype(&gsl_fft_complex_wavetable_free)>
       table;
-    unique_ptr<gsl_fft_complex_workspace,
-               decltype(&gsl_fft_complex_workspace_free)>
-      work;
 
-    explicit FFTCache(size_t npts)
-        : data(2 * npts),
-          wr(npts / 2 + 1),
+    explicit Tables(size_t npts)
+        : wr(npts / 2 + 1),
           wi(npts / 2 + 1),
           table(gsl_fft_complex_wavetable_alloc(npts),
-                gsl_fft_complex_wavetable_free),
-          work(gsl_fft_complex_workspace_alloc(npts),
-               gsl_fft_complex_workspace_free) {
-      if (!table || !work) throw bad_alloc();
+                gsl_fft_complex_wavetable_free) {
+      if (!table) throw bad_alloc();
       for (size_t j = 0; j <= npts / 2; ++j) {
         wr[j] = cos(M_PI * j / npts);
         wi[j] = sin(M_PI * j / npts);
       }
     }
   };
-  thread_local array<optional<FFTCache>, numeric_limits<size_t>::digits>
-    transforms;
-  auto& plan = transforms[countr_zero(N)];
-  if (!plan) plan.emplace(N);
-  FFTCache& cache = *plan;
+  constexpr auto lengths = numeric_limits<size_t>::digits;
+  static array<once_flag, lengths> ready;
+  static array<optional<Tables>, lengths> tables;
+  const auto index = countr_zero(N);
+  call_once(ready[index], [&] { tables[index].emplace(N); });
+  const Tables& plan = *tables[index];
+
+  // GSL writes to both the input and the workspace.
+  struct Scratch {
+    vector<double> data;
+    unique_ptr<gsl_fft_complex_workspace,
+               decltype(&gsl_fft_complex_workspace_free)>
+      work;
+
+    explicit Scratch(size_t npts)
+        : data(2 * npts),
+          work(gsl_fft_complex_workspace_alloc(npts),
+               gsl_fft_complex_workspace_free) {
+      if (!work) throw bad_alloc();
+    }
+  };
+  thread_local array<optional<Scratch>, lengths> scratch;
+  auto& buffers = scratch[index];
+  if (!buffers) buffers.emplace(N);
+  auto& cache = *buffers;
 
   // Need Im X[m] for X[m] = sum_k f[k] exp(i*pi*m*k/N).  The N-point FFT Z
   // of z[j] = f[2*j] + i*f[2*j+1], padded with zeros, is enough.
   copy(f.begin(), f.end(), cache.data.begin());
   fill(cache.data.begin() + N, cache.data.end(), 0.0);
   const int status = gsl_fft_complex_backward(
-    cache.data.data(), 1, N, cache.table.get(), cache.work.get());
+    cache.data.data(), 1, N, plan.table.get(), cache.work.get());
   if (status != GSL_SUCCESS)
     throw invalid_argument("Fourier Transformation failed.");
 
@@ -123,7 +139,7 @@ QuantityType fftgtof(const QuantityType& g, double rstep, double rmin) {
     const double ei = c * (z[2 * m + 1] - z[2 * mc + 1]);
     const double orr = c * (z[2 * m + 1] + z[2 * mc + 1]);
     const double oi = c * (z[2 * mc] - z[2 * m]);
-    const double t = cache.wr[m] * oi + cache.wi[m] * orr;
+    const double t = plan.wr[m] * oi + plan.wi[m] * orr;
     f[m] = ei + t;
     f[mc] = t - ei;
   }

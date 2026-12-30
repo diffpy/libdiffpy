@@ -14,10 +14,13 @@
  *
  *****************************************************************************/
 
-#include <cmath>
+#include <algorithm>
 #include <array>
 #include <barrier>
+#include <cmath>
 #include <future>
+#include <span>
+#include <utility>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -151,34 +154,46 @@ TEST_CASE("TestPDFUtils::test_fftftog", "[PDFUtils]") {
 }
 
 TEST_CASE("TestPDFUtils::test_fft_threads", "[PDFUtils]") {
-  // Same length, different data and steps: threads must not share FFT state.
+  // The workers initialize one length concurrently with different inputs.
   constexpr int nthreads = 4;
-  constexpr int npts = 1024;
+  constexpr int npts = 4096;
+  constexpr int padding = npts - 256;
   array<QuantityType, nthreads> signals, expected;
   array<double, nthreads> steps;
   for (int i = 0; i < nthreads; ++i) {
-    signals[i] = makeSignal(npts);
+    signals[i] = makeSignal(npts - padding);
     for (double& v : signals[i]) v = (i + 1) * v + 0.1 * i;
-    signals[i][0] = 0.0;
     steps[i] = 0.01 * (i + 1);
-    expected[i] = sumgtof(signals[i], steps[i]);
+    expected[i] = sumgtof(signals[i], steps[i], padding);
   }
   barrier ready(nthreads);
-  array<future<double>, nthreads> workers;
+  using Transforms = pair<QuantityType, QuantityType>;
+  auto transform = [&](int i) {
+    auto f = fftgtof(signals[i], steps[i], padding * steps[i]);
+    auto g = fftftog(f, M_PI / (npts * steps[i]));
+    return Transforms{std::move(f), std::move(g)};
+  };
+  array<future<array<Transforms, 16>>, nthreads> workers;
   for (int i = 0; i < nthreads; ++i) {
     workers[i] = async(launch::async, [&, i] {
       ready.arrive_and_wait();
-      double error = 0.0;
-      for (int repeat = 0; repeat < 16; ++repeat) {
-        const auto f = fftgtof(signals[i], steps[i]);
-        error = max(error, maxRelativeError(f, expected[i]));
-        const auto g = fftftog(f, M_PI / (npts * steps[i]));
-        error = max(error, maxRelativeError(g, signals[i]));
-      }
-      return error;
+      array<Transforms, 16> runs;
+      for (auto& run : runs) run = transform(i);
+      return runs;
     });
   }
-  for (auto& worker : workers) CHECK(worker.get() < RELTOL);
+  for (auto& worker : workers) worker.wait();
+  for (int i = 0; i < nthreads; ++i) {
+    const auto [serialF, serialG] = transform(i);
+    CHECK(maxRelativeError(serialF, expected[i]) < RELTOL);
+    QuantityType padded(padding, 0.0);
+    padded.insert(padded.end(), signals[i].begin(), signals[i].end());
+    CHECK(maxRelativeError(serialG, padded) < RELTOL);
+    for (const auto& [f, g] : workers[i].get()) {
+      CHECK(ranges::equal(as_bytes(span(f)), as_bytes(span(serialF))));
+      CHECK(ranges::equal(as_bytes(span(g)), as_bytes(span(serialG))));
+    }
+  }
 }
 
 // End of file

@@ -81,22 +81,30 @@ const std::vector<const CalculationKernel*>& cudaKernels() {
     static const CalculationKernel doubles = {
       "cuda",
       cpu.gaussianWindow,
+      cpu.gaussianPolyWindow,
       cpu.debyeSum,
+      cpu.debyeDerivative,
       cpu.bondCandidates,
       kernels::cudaPDFPairSum,
       kernels::cudaDebyePairSum,
       kernels::makeCudaWorkspace,
       true,
+      kernels::cudaPDFDerivativeSum,
+      kernels::cudaDebyeDerivativeSum,
     };
     static const CalculationKernel mixed = {
       "cuda-mixed",
       cpu.gaussianWindow,
+      cpu.gaussianPolyWindow,
       cpu.debyeSum,
+      cpu.debyeDerivative,
       cpu.bondCandidates,
       kernels::cudaPDFPairSumMixed,
       kernels::cudaDebyePairSumMixed,
       kernels::makeCudaWorkspace,
       true,
+      kernels::cudaPDFDerivativeSumMixed,
+      kernels::cudaDebyeDerivativeSumMixed,
     };
     rv = {&doubles, &mixed};
 #endif

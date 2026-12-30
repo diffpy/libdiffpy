@@ -44,6 +44,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(diffpy PRIVATE Threads::Threads)
 target_sources(diffpy PRIVATE
   "${_kernel_dir}/CalculationKernelCPU.cpp"
+  "${_kernel_dir}/PDFDerivativeSum.cpp"
   "${_kernel_dir}/CalculationKernelScalar.cpp"
   "${_kernel_dir}/CalculationKernelDispatch.cpp"
   "${_kernel_dir}/PairTable.cpp")
@@ -57,6 +58,7 @@ else()
 endif()
 set_source_files_properties(
   "${_kernel_dir}/CalculationKernelCPU.cpp"
+  "${_kernel_dir}/PDFDerivativeSum.cpp"
   "${_kernel_dir}/CalculationKernelScalar.cpp"
   "${_kernel_dir}/PairTable.cpp"
   PROPERTIES COMPILE_OPTIONS "${_kernel_math_options}")

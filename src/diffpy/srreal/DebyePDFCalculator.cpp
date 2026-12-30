@@ -96,7 +96,7 @@ eventticker::EventTicker& DebyePDFCalculator::ticker() const {
 
 QuantityType DebyePDFCalculator::getPDF() const {
   QuantityType rgrid = this->getRgrid();
-  QuantityType pdf0 = this->getPDFAtQmin(this->getQmin());
+  QuantityType pdf0 = this->getPDFAtQmin(this->getQmin(), this->getF(), rgrid);
   QuantityType pdf1 = this->applyEnvelopes(rgrid, pdf0);
   return pdf1;
 }
@@ -111,7 +111,7 @@ QuantityType DebyePDFCalculator::getRDF() const {
 }
 
 QuantityType DebyePDFCalculator::getRDFperR() const {
-  return this->getPDFAtQmin(0.0);
+  return this->getPDFAtQmin(0.0, this->getF(), this->getRgrid());
 }
 
 // Q-range configuration
@@ -224,6 +224,8 @@ void DebyePDFCalculator::accept(diffpy::BaseAttributesVisitor& v) const {
 void DebyePDFCalculator::resetValue() {
   this->cacheRlimitsData();
   this->updateQstep();
+  mevaluatedrmin = this->rcalclo();
+  mevaluatedrmax = this->rcalchi();
   this->BaseDebyeSum::resetValue();
 }
 
@@ -247,18 +249,17 @@ double DebyePDFCalculator::sfSiteAtQ(int siteidx, const double& Q) const {
 
 // Private Methods -----------------------------------------------------------
 
-QuantityType DebyePDFCalculator::getPDFAtQmin(double qmin) const {
-  // build a zero padded F vector that gives dr <= rstep
-  QuantityType fpad = this->getF();
+QuantityType DebyePDFCalculator::getPDFAtQmin(double qmin, QuantityType fpad,
+                                              const QuantityType& rgrid) const {
   // zero all F values below qmin
   int nqmin = pdfutils_qminSteps(qmin, this->getQstep());
   if (nqmin > int(fpad.size())) nqmin = fpad.size();
   fill(fpad.begin(), fpad.begin() + nqmin, 0.0);
+  // build a zero padded F vector that gives dr <= rstep
   int nfromdr = int(ceil(M_PI / this->getRstep() / this->getQstep()));
   if (nfromdr > int(fpad.size())) fpad.resize(nfromdr, 0.0);
   QuantityType gpad = fftftog(fpad, this->getQstep());
   const double drpad = M_PI / (gpad.size() * this->getQstep());
-  QuantityType rgrid = this->getRgrid();
   QuantityType pdf0(rgrid.size());
   QuantityType::const_iterator ri = rgrid.begin();
   QuantityType::iterator pdfi = pdf0.begin();

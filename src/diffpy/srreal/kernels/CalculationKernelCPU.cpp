@@ -23,18 +23,23 @@ namespace diffpy {
 namespace srreal {
 namespace kernels {
 
-namespace {
-
-// Each worker groups a bounded number of pairs before running the SIMD
-// windows. Symmetric structures often need only a few distinct windows.
-constexpr long long GROUP_BATCH = 65536;
-constexpr long long PAIRS_PER_WORKER = 8192;
-
 int workerCount(long long pairs) {
+  constexpr long long PAIRS_PER_WORKER = 8192;
   if (pairs < 2 * PAIRS_PER_WORKER) return 1;
   const long long hardware = std::max(1u, std::thread::hardware_concurrency());
   return int(std::min(pairs / PAIRS_PER_WORKER, hardware));
 }
+
+// Futures from std::async also wait on destruction when a worker throws.
+void runWorkers(int nworkers, const std::function<void(int)>& run) {
+  std::vector<std::future<void>> pending;
+  for (int i = 1; i < nworkers; ++i)
+    pending.push_back(std::async(std::launch::async, std::cref(run), i));
+  run(0);
+  for (auto& task : pending) task.get();
+}
+
+namespace {
 
 struct Worker {
   PairGroups groups;
@@ -85,12 +90,7 @@ PairSumStats sumPairs(const PairSumArgs& a, int npts,
     }
     w.stats = stats;
   };
-  std::vector<std::future<void>> pending;
-  for (int i = 1; i < nworkers; ++i) {
-    pending.push_back(std::async(std::launch::async, run, i));
-  }
-  run(0);
-  for (auto& task : pending) task.get();
+  runWorkers(nworkers, run);
 
   PairSumStats stats;
   for (const Worker& w : workers) {
@@ -132,17 +132,10 @@ PairSumStats cpuPDFPairSum(const PDFPairSumArgs& a, GaussianWindow gaussian) {
 PairSumStats cpuDebyePairSum(const DebyePairSumArgs& a, DebyeSum debye) {
   if (a.kqlo >= a.kqhi) return {};
   auto group = [&](PairGroups& groups, const Pair& p, double width) {
-    const int t0 = a.typeofsite[p.site0], t1 = a.typeofsite[p.site1];
-    const auto typepair = std::int64_t(t0) * a.ntypes + t1;
-    groups.add(p.dist, fwhmToSigma(width), typepair, 1.0, p.weight);
+    groupDebyePair(a, groups, p, width, 1.0);
   };
   auto peak = [&](double* out, const PairGroups::Group& g) {
-    // Test the cutoff at the scale of one pair before multiplying by count.
-    const int t0 = int(g.tag / a.ntypes), t1 = int(g.tag % a.ntypes);
-    debye({out, a.kqlo, a.kqhi, a.qstep, g.dist, g.width, double(g.weight),
-           a.prec, a.sf + size_t(a.curve[t0]) * a.nq,
-           a.sf + size_t(a.curve[t1]) * a.nq, g.scale, a.occupancy[t0],
-           a.occupancy[t1]});
+    debye(debyeSumArgs(a, out, g, g.scale));
   };
   return sumPairs(a, a.nq, group, peak);
 }

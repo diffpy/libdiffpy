@@ -73,6 +73,11 @@ class DLL_EXPORT PQEvaluatorBasic {
   bool getFlag(PQEvaluatorFlag flag) const;
   void setupParallelRun(int cpuindex, int ncpu);
   bool isParallel() const;
+  /// Whether a calculation completed after the last configuration change.
+  bool isValueCurrent(const eventticker::EventTicker& configuration) const {
+    return configuration < mvalue_ticker;
+  }
+  void invalidate() { mvalue_ticker = {}; }
 
  protected:
   // data
