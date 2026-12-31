@@ -23,6 +23,7 @@
 *****************************************************************************/
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <memory>
@@ -69,17 +70,17 @@ class WaasKirfFormula {
     return rv;
   }
 
-  double Z() const {
-    double rv = c;
-    for (int i = 0; i < WKTerms; ++i) rv += a[i];
-    return round(rv);
-  }
-
+  // Mott-Bethe formula with Z = xrayatstol(0), which is finite at stol = 0:
+  // 0.023934 * sum(a * (1 - exp(-b * stol**2))) / stol**2
   double electronatstol(double stol) const {
-    using diffpy::mathutils::DOUBLE_MAX;
-    using diffpy::mathutils::eps_eq;
-    if (eps_eq(stol, 0.0)) return DOUBLE_MAX;
-    double rv = 0.023934 * (this->Z() - this->xrayatstol(stol)) / (stol * stol);
+    const double s2 = stol * stol;
+    double rv = 0.0;
+    for (int i = 0; i < WKTerms; ++i) {
+      const double x = b[i] * s2;
+      const double g = (x == 0.0) ? 1.0 : -expm1(-x) / x;
+      rv += a[i] * b[i] * g;
+    }
+    rv *= 0.023934;
     return rv;
   }
 

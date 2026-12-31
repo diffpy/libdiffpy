@@ -16,7 +16,8 @@
  *
  * SFTElectron gives Q-dependent electron scattering factor according to
  * the formula in International Tables Volume C, page 224.
- * The formula diverges at Q = 0, where SFTElectron returns DOUBLE_MAX.
+ * The X-ray scattering factor at Q = 0 is used as Z, so the value is finite
+ * at all Q and at Q = 0 equals the limit Z <r**2> / (3 a0).
  *
  *****************************************************************************/
 
